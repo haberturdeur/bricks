@@ -2,8 +2,10 @@
 
 #include "bricks/disnet/transport.hpp"
 #include "bricks/utility/serdes.hpp"
+#include "bricks/utility/typelist.hpp"
 
 #include <array>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -17,8 +19,19 @@ namespace bricks::disnet {
 
 template <typename... Ts>
 struct PacketSet {
-    using variant_type = std::variant<Ts...>;
-    static constexpr std::size_t count = sizeof...(Ts);
+    using list_type = bricks::utility::type_list::type<Ts...>;
+    using variant_type = typename list_type::variant_type;
+    static constexpr std::size_t count = list_type::size;
+
+    template <typename Packet>
+    static consteval bool contains() {
+        return list_type::template contains<Packet>();
+    }
+
+    template <typename Packet>
+    static consteval std::size_t index_of() {
+        return list_type::template index_of<Packet>();
+    }
 };
 
 template <typename T>
@@ -51,40 +64,17 @@ inline std::optional<EncodedPacket> decode_packet_envelope(std::span<const std::
 }
 
 template <typename Packet, typename Set>
-inline constexpr bool packet_in_set_v = false;
-
-template <typename Packet, typename... Packets>
-inline constexpr bool packet_in_set_v<Packet, PacketSet<Packets...>> = (std::same_as<Packet, Packets> || ...);
-
-template <typename Packet, typename Set>
-concept PacketInSet = packet_in_set_v<Packet, Set>;
-
-template <typename Packet, typename... Packets>
-consteval std::size_t packet_set_index_impl() {
-    std::size_t result = 0;
-    std::size_t current = 0;
-    ((std::same_as<Packet, Packets> ? result = current : 0, ++current), ...);
-    return result;
-}
-
-template <typename Packet, typename Set>
-struct packet_set_index;
-
-template <typename Packet, typename... Packets>
-struct packet_set_index<Packet, PacketSet<Packets...>> {
-    static_assert((std::same_as<Packet, Packets> || ...), "Packet is not present in this PacketSet");
-    static constexpr std::size_t value = packet_set_index_impl<Packet, Packets...>();
-};
-
-template <typename Packet, typename Set>
-inline constexpr std::size_t packet_set_index_v = packet_set_index<Packet, Set>::value;
+concept PacketInSet = requires {
+    { Set::template contains<Packet>() } -> std::convertible_to<bool>;
+} && Set::template contains<Packet>();
 
 template <typename PacketSetT, bricks::utility::Serializable Packet>
 EncodedPacket serialize_packet(const Packet& packet) {
     static_assert(PacketInSet<Packet, PacketSetT>, "Packet is not present in this PacketSet");
-    static_assert(packet_set_index_v<Packet, PacketSetT> <= 0xFF, "Mux packet index must fit in one byte");
+    constexpr std::size_t idx = PacketSetT::template index_of<Packet>();
+    static_assert(idx <= 0xFF, "Mux packet index must fit in one byte");
     return EncodedPacket{
-        .packet_index = static_cast<std::uint8_t>(packet_set_index_v<Packet, PacketSetT>),
+        .packet_index = static_cast<std::uint8_t>(idx),
         .payload = bricks::utility::serialize(packet),
     };
 }
@@ -135,7 +125,7 @@ private:
 
     template <typename Packet>
     void dispatch(Address source, Packet packet) {
-        constexpr std::size_t idx = detail::packet_set_index_v<Packet, PacketsT>;
+        constexpr std::size_t idx = PacketsT::template index_of<Packet>();
         if (!m_handlers[idx])
             return;
         Variant variant = std::move(packet);
@@ -198,7 +188,7 @@ public:
     template <typename Packet, typename Fn>
     void on(Fn&& fn) {
         static_assert(detail::PacketInSet<Packet, PacketsT>, "Packet is not present in this PacketSet");
-        constexpr std::size_t idx = detail::packet_set_index_v<Packet, PacketsT>;
+        constexpr std::size_t idx = PacketsT::template index_of<Packet>();
         m_handlers[idx] = [handler = std::forward<Fn>(fn)](Address source, Variant& packet) {
             handler(source, std::get<Packet>(packet));
         };

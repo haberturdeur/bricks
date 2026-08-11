@@ -2,6 +2,7 @@
 
 #include "esp_event_base.h"
 #include "exceptions.hpp"
+#include "bricks/utility/typelist.hpp"
 
 #include <esp_event.h>
 
@@ -16,19 +17,6 @@
 
 namespace bricks::events {
 
-template<typename T, typename... Ts>
-struct index_of;
-
-template<typename T, typename... Ts>
-struct index_of<T, T, Ts...> : std::integral_constant<std::size_t, 0> {};
-
-template<typename T, typename U, typename... Ts>
-struct index_of<T, U, Ts...>
-    : std::integral_constant<std::size_t, 1 + index_of<T, Ts...>::value> {};
-
-template<typename T, typename... Ts>
-constexpr std::size_t index_of_v = index_of<T, Ts...>::value;
-
 template<typename T, typename E = int>
 concept BaseConcept = requires {
     { T::template contains<E>() } -> std::convertible_to<bool>;
@@ -39,18 +27,20 @@ concept EventOfBase = BaseConcept<Base, E> && Base::template contains<E>();
 
 template<const esp_event_base_t& BaseSymbol, typename... Events>
 struct Base {
+    using events = bricks::utility::type_list::type<Events...>;
+
     static inline const esp_event_base_t base_value = BaseSymbol;
 
     template<typename E>
     static consteval bool contains() {
-        return (std::same_as<E, Events> || ...);
+        return events::template contains<E>();
     }
 
     template<EventOfBase<Base> E>
     static consteval int32_t id() {
         static_assert(contains<E>(),
                       "Event type E is not part of this Base");
-        return static_cast<int32_t>(index_of_v<E, Events...>);
+        return static_cast<int32_t>(events::template index_of<E>());
     }
 };
 
@@ -445,5 +435,4 @@ struct Unique : T {};
 } // namespace utils
 
 } // namespace bricks::events
-
 
