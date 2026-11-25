@@ -145,3 +145,180 @@ naming.event<MyEvent>("button-press");
 std::ofstream out("schwi_visualization.json");
 out << bricks::schwi::visualization_json(sim, naming);
 ```
+
+## Probabilistic objective movement
+
+Use `start_objective_movement` to give each player weighted choices between
+objectives, random dwell times, and a speed sampled for each journey:
+
+```cpp
+using namespace bricks::schwi;
+using namespace std::chrono_literals;
+
+Simulation sim({.seed = 42});
+auto players = sim.add_device_class([] { return 0; });
+auto player = sim.add_device(players);
+ObjectiveMovement movement{
+    .objectives = {
+        // Position, dwell range in seconds, {destination index, relative weight}.
+        {{0, 0},   {5, 15},  {{1, 3}, {2, 1}}},
+        {{100, 0}, {10, 30}, {{0, 1}, {2, 2}}},
+        {{0, 100}, {10, 30}, {{0, 1}, {1, 2}}},
+    },
+    .speed = {1.0, 2.5}, // Position units per second.
+    .update_interval = 100ms,
+};
+auto motion = start_objective_movement(sim, player, movement, 10min);
+sim.run();
+```
+
+- Starting places the device at `initial_objective` (default index zero).
+- Outgoing weights are relative: weights 3 and 1 mean probabilities 75% and 25%.
+  Zero-weight edges are disabled; no positive outgoing weights means stay there.
+- Dwell and speed use uniform sampling. Each arrival, including the initial
+  placement, schedules a targeted `ObjectiveReached{objective}` event. Bind it
+  with `on<ObjectiveReached>` to simulate interactions at stations.
+- Travel follows straight lines with positions updated at `update_interval`.
+  Radio calculations and visualization use those positions. Arrival and departure
+  timing have up to one update interval of discretization error per visit;
+  positions are held fixed between updates. No obstacle avoidance is modeled.
+- Duration is relative to the start call and required to be positive. Movement
+  never schedules beyond this horizon; a final partial step is included.
+  Zero-distance cycles still advance time. Other game events may extend the run.
+- `motion.stop()` cancels future movement updates; already queued arrival events
+  still dispatch. Discarding the handle leaves movement running. Stop an old
+  movement before starting another for the same device or moving it manually.
+- `Config::seed` defaults to zero. Identical seeds and setup order reproduce
+  movement. Each start obtains a separate random stream, so subsequent players
+  do not perturb earlier players. `make_random_engine()` is also available for
+  other stochastic simulation components; calls consume streams in setup order.
+- Invalid ranges, positions, weights, indices, and intervals throw before starting.
+
+The game example models players moving between a base, enclaves, and a meeting
+point, broadcasting when they arrive. Its seed is a command-line argument:
+
+```sh
+cmake -S schwi -B /tmp/schwi-build
+cmake --build /tmp/schwi-build --target schwi_objective_movement
+cd /tmp && /tmp/schwi-build/schwi_objective_movement 42
+```
+
+Load `schwi_movement.json` in `examples/inspector.html` to inspect the run.
+The movement API is in `bricks/schwi/movement.hpp`, also included by the umbrella header.
+
+### Strategies driven by game state
+
+Set `ObjectiveMovement::strategy` to choose weights from the state at departure.
+The callback receives the simulation, player handle, current objective index,
+and that objective's default transitions. It returns replacement transitions;
+these may include any objective in the model, even ones absent from the defaults.
+For example, with application-defined `PlayerState` and `GameState` device states:
+
+```cpp
+movement.strategy = [game](const Simulation& current, DeviceHandle player,
+                           std::size_t objective,
+                           std::span<const ObjectiveTransition> defaults) {
+    const auto& self = current.state<PlayerState>(player);
+    if (self.carrying_supplies)
+        return std::vector<ObjectiveTransition>{{current.state(game).priority_enclave, 1}};
+
+    // Otherwise use the normal weighted routes.
+    return std::vector<ObjectiveTransition>{defaults.begin(), defaults.end()};
+};
+```
+
+The engine samples from those weights using the player's seeded stream. A single
+positive destination makes a deterministic choice; several express preferences.
+Keep callbacks deterministic for replay: use simulation time and modeled state
+rather than wall-clock time or external randomness. The callback can read any
+registered device's state or position, so it can model inventory, team roles,
+objective ownership, threats, or visit history maintained by arrival handlers.
+For strategies with limited knowledge, read only the player's locally known state.
+
+Decisions happen after dwelling and before travel. An empty or all-zero result
+means wait and retry every `update_interval` until the movement duration expires.
+Without a strategy, an objective with no positive outgoing weights remains
+terminal as before. A chosen destination stays fixed throughout that journey;
+state changes affect the next decision. Arrival handlers run before the next
+strategy evaluation, allowing pickups or deliveries to change subsequent choices.
+
+Returned indices and weights are checked before selection. Invalid output throws
+`std::invalid_argument` from `run()`/`run_until()`; callback exceptions propagate as
+well, and that movement schedules no further updates. The callback is owned by the
+movement; any references it captures must remain valid for the run. The supplied
+default-transition span is only valid during the callback.
+
+The runnable `schwi_objective_movement` example includes couriers that return to
+base for supplies and explorers that bias their routes toward a priority enclave.
+A scheduled game event changes that priority after five minutes. Both strategies
+share the objective map while reading each player's own state.
+
+## Periodic movement callbacks
+
+`Simulation::register_movement_callback(device_class, callback)` registers a
+callback for one reusable device class. Each call receives the simulation,
+device handle, step duration, and that device's `std::any` data, and returns a
+velocity in position units per second. Classes without a callback remain
+stationary. The callback runs at the start of each interval, and the returned
+velocities drive movement until the next interval. Callback objects may hold
+mutable captured state; replacing a class callback takes effect on the next tick.
+`DeviceClass::handle` identifies the reusable class definition; copies and
+instances share it, while separately registered classes have distinct handles
+even when they use the same state type. Handles are process-local identities, not
+stable IDs for saving or random seeding. It can also be passed directly when
+registering a callback.
+
+Set data with
+`set_device_data`; the simulation owns it. Data is empty by default, and
+`std::any_cast<T&>` provides mutable typed access. Values must be copy-constructible
+to be stored in `std::any`; use a `std::shared_ptr<T>` for noncopyable state. A
+callback may add devices without invalidating the current data reference. Replacing
+the same device's data during its callback preserves the `std::any` object address,
+but invalidates references to its contained value. Each callback sees live device
+positions, including changes made by earlier callbacks in the same tick. Movement
+is integrated before dispatching each event, so radio and input handlers observe
+positions at the event time. `Config::minimum_movement_update` defaults to zero
+for exact integration; a positive threshold batches elapsed time across events,
+with position lag bounded by the fastest device speed times that threshold. Tick
+boundaries, the horizon, and calls to `set_position` always flush pending movement.
+Movement velocities last only for the current `run_for` call. Calling `run`,
+`run_until`, or another `run_for` from a callback throws `std::logic_error`.
+Avoid running objective walkers and this callback on the same devices because
+both update their positions. Existing typed event handlers and queued
+application-defined input events remain available; define an input event type and
+schedule it with `sim.at` or `sim.after`.
+
+The `schwi_cpp_game` example is a complete native C++ movement simulation:
+
+```cpp
+struct Walker { Position target; };
+auto walkers = sim.add_device_class([] { return 0; });
+auto vehicles = sim.add_device_class([] { return 0; });
+auto device = sim.add_device(walkers);
+sim.set_device_data(device, Walker{{10, 0}});
+auto step = [](Simulation& current, DeviceHandle device, Simulation::Duration dt,
+               std::any& data, double limit) -> Position {
+    if (!data.has_value()) return {};
+    auto& walker = std::any_cast<Walker&>(data);
+    const auto here = current.position(device);
+    const double dx = walker.target.x - here.x, dy = walker.target.y - here.y;
+    const double distance = std::hypot(dx, dy);
+    if (distance == 0) return {};
+    const double seconds = std::chrono::duration<double>(dt).count();
+    const double speed = std::min(limit, distance / seconds);
+    return {speed * dx / distance, speed * dy / distance};
+};
+sim.register_movement_callback(walkers, [step](Simulation& current, DeviceHandle d, auto dt, std::any& data) {
+    return step(current, d, dt, data, 1.0);
+});
+sim.register_movement_callback(vehicles, [step](Simulation& current, DeviceHandle d, auto dt, std::any& data) {
+    return step(current, d, dt, data, 3.0);
+});
+sim.run_for(5s, 100ms);
+```
+
+```sh
+cmake -S schwi -B /tmp/schwi-build
+cmake --build /tmp/schwi-build --target schwi_cpp_game
+cd /tmp && /tmp/schwi-build/schwi_cpp_game 42
+```

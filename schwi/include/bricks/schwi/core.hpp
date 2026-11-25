@@ -2,6 +2,8 @@
 
 #include <cassert>
 #include <algorithm>
+#include <any>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -11,8 +13,10 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <map>
 #include <optional>
 #include <queue>
+#include <random>
 #include <stdexcept>
 #include <type_traits>
 #include <typeindex>
@@ -34,6 +38,19 @@ struct DeviceHandle {
 
     auto operator<=>(const DeviceHandle&) const = default;
 };
+
+/** Stable identity for one reusable DeviceClass definition. */
+struct DeviceClassHandle {
+    std::uint64_t value = 0;
+    auto operator<=>(const DeviceClassHandle&) const = default;
+};
+
+namespace detail {
+inline DeviceClassHandle next_device_class_handle() {
+    static std::atomic<std::uint64_t> next{1};
+    return {next.fetch_add(1, std::memory_order_relaxed)};
+}
+} // namespace detail
 
 /**
  * @brief Strongly typed handle for a device whose state type is known.
@@ -133,6 +150,8 @@ struct RadioConfig {
  */
 struct Config {
     RadioConfig radio{};
+    std::uint64_t seed = 0;
+    std::chrono::steady_clock::duration minimum_movement_update = std::chrono::steady_clock::duration::zero();
 };
 
 namespace detail {
@@ -169,6 +188,9 @@ EventBinding<Event, Fn> on(Fn&& fn) {
 template <typename State, typename... Bindings>
 struct DeviceClass {
     using state_type = State;
+
+    /** Stable identity shared by copies of this class definition and its instances. */
+    DeviceClassHandle handle{};
 
     struct FactoryConcept {
         virtual ~FactoryConcept() = default;
@@ -283,7 +305,15 @@ public:
     /**
      * @brief Create a simulation with optional radio configuration overrides.
      */
-    explicit Simulation(Config config = {}) : m_config(std::move(config)) {}
+    explicit Simulation(Config config = {}) : m_config(std::move(config)), m_random(m_config.seed) {
+        if (m_config.minimum_movement_update < Duration::zero())
+            throw std::invalid_argument("minimum movement update must be nonnegative");
+    }
+
+    /** @brief Create an independent deterministic random stream for a simulation component. */
+    [[nodiscard]] std::mt19937_64 make_random_engine() {
+        return std::mt19937_64{m_random()};
+    }
 
     /**
      * @brief Add a reusable device definition backed by a state factory and one or more event bindings.
@@ -296,6 +326,7 @@ public:
         using FactoryModelT = typename DeviceClassT::template FactoryModel<std::decay_t<Factory>>;
 
         return DeviceClassT{
+            .handle = detail::next_device_class_handle(),
             .factory = std::make_shared<FactoryModelT>(std::forward<Factory>(factory)),
             .bindings = std::tuple<std::decay_t<Bindings>...>{std::forward<Bindings>(bindings)...},
         };
@@ -307,7 +338,65 @@ public:
     template <typename State, typename... Bindings>
     TypedDeviceHandle<State> add_device(const DeviceClass<State, Bindings...>& device_class) {
         return TypedDeviceHandle<State>{.raw = _instantiate_device(device_class.factory->create(), device_class.bindings,
-                                                                   std::index_sequence_for<Bindings...>{})};
+                                                                   device_class.handle, std::index_sequence_for<Bindings...>{})};
+    }
+
+    using MovementCallback = std::function<Position(Simulation&, DeviceHandle, Duration, std::any&)>;
+
+    /** Register a persistent callback for one device class. */
+    void register_movement_callback(DeviceClassHandle class_handle, MovementCallback callback) {
+        if (!callback) throw std::invalid_argument("movement callback must not be null");
+        m_movement_callbacks[class_handle] = std::make_shared<MovementCallback>(std::move(callback));
+    }
+
+    template <typename State, typename... Bindings>
+    void register_movement_callback(const DeviceClass<State, Bindings...>& device_class, MovementCallback callback) {
+        register_movement_callback(device_class.handle, std::move(callback));
+    }
+
+    /** Replace the simulation-owned per-device callback data. */
+    void set_device_data(DeviceHandle handle, std::any data) {
+        *_device_at(handle).data = std::move(data);
+    }
+
+    /** Access a device's simulation-owned callback data. */
+    std::any& device_data(DeviceHandle handle) { return *_device_at(handle).data; }
+    const std::any& device_data(DeviceHandle handle) const { return *_device_at(handle).data; }
+
+    /** Advance through a finite horizon, including a partial final interval. */
+    void run_for(Duration duration, Duration interval) {
+        AdvanceGuard guard(m_advancing);
+        if (duration < Duration::zero() || interval <= Duration::zero())
+            throw std::invalid_argument("run_for requires nonnegative duration and positive interval");
+        if (duration > TimePoint::max() - m_now)
+            throw std::invalid_argument("run_for horizon overflows simulation time");
+        const TimePoint end = m_now + duration;
+        if (duration == Duration::zero()) {
+            _run_until(m_now);
+            return;
+        }
+        struct MovementCleanup {
+            Simulation& sim;
+            ~MovementCleanup() {
+                for (auto& device : sim.m_devices) device.velocity = {};
+                sim.m_movement_active = false;
+                sim.m_pending_movement = Duration::zero();
+                sim.m_force_movement_at.reset();
+            }
+        } cleanup{*this};
+        m_movement_active = true;
+        m_last_movement_time = m_now;
+        m_pending_movement = Duration::zero();
+        while (m_now < end) {
+            _run_until(m_now);
+            const Duration dt = std::min(interval, end - m_now);
+            _decide_movement_velocities(dt);
+            const TimePoint step_end = m_now + dt;
+            m_force_movement_at = step_end;
+            _run_until(step_end);
+            _integrate_movement_to(m_now, true);
+            m_force_movement_at.reset();
+        }
     }
 
     /**
@@ -357,39 +446,16 @@ public:
      * @brief Run until the event queue is empty.
      */
     void run() {
-        while (!m_queue.empty()) {
-            ScheduledEvent event = std::move(const_cast<ScheduledEvent&>(m_queue.top()));
-            m_queue.pop();
-            m_now = event.time;
-            m_current_event_id = event.id;
-            struct CurrentEventReset {
-                std::optional<EventId>& current_event_id;
-                ~CurrentEventReset() {
-                    current_event_id.reset();
-                }
-            } reset{m_current_event_id};
-            event.action(*this);
-        }
+        AdvanceGuard guard(m_advancing);
+        while (!m_queue.empty()) _dispatch_next();
     }
 
     /**
      * @brief Run all scheduled work up to and including @p until.
      */
     void run_until(TimePoint until) {
-        while (!m_queue.empty() && m_queue.top().time <= until) {
-            ScheduledEvent event = std::move(const_cast<ScheduledEvent&>(m_queue.top()));
-            m_queue.pop();
-            m_now = event.time;
-            m_current_event_id = event.id;
-            struct CurrentEventReset {
-                std::optional<EventId>& current_event_id;
-                ~CurrentEventReset() {
-                    current_event_id.reset();
-                }
-            } reset{m_current_event_id};
-            event.action(*this);
-        }
-        m_now = std::max(m_now, until);
+        AdvanceGuard guard(m_advancing);
+        _run_until(until);
     }
 
     /**
@@ -511,6 +577,13 @@ public:
      * @brief Set the position of a device for future radio calculations.
      */
     void set_position(DeviceHandle handle, Position position) {
+        (void)_device_at(handle);
+        _integrate_movement_to(m_now, true);
+        _set_position(handle, position);
+    }
+
+private:
+    void _set_position(DeviceHandle handle, Position position) {
         Device& device = _device_at(handle);
         device.position = position;
         device.has_position = true;
@@ -522,6 +595,8 @@ public:
             .caused_by_event_id = m_current_event_id,
         });
     }
+
+public:
 
     /**
      * @brief Read the current position of a device.
@@ -549,13 +624,92 @@ private:
     friend std::string visualization_json(const Simulation& sim);
     friend std::string visualization_json(const Simulation& sim, const VisualizationNamingRegistry& registry);
 
+    struct AdvanceGuard {
+        bool& advancing;
+        explicit AdvanceGuard(bool& flag) : advancing(flag) {
+            if (advancing) throw std::logic_error("nested simulation time advancement is not allowed");
+            advancing = true;
+        }
+        ~AdvanceGuard() { advancing = false; }
+    };
+
+    void _run_until(TimePoint until) {
+        while (!m_queue.empty() && m_queue.top().time <= until) _dispatch_next();
+        m_now = std::max(m_now, until);
+        if (m_movement_active)
+            _integrate_movement_to(m_now, m_force_movement_at && *m_force_movement_at == m_now);
+    }
+
+    void _dispatch_next() {
+        ScheduledEvent event = std::move(const_cast<ScheduledEvent&>(m_queue.top()));
+        m_queue.pop();
+        m_now = event.time;
+        if (m_movement_active)
+            _integrate_movement_to(m_now, m_force_movement_at && *m_force_movement_at == m_now);
+        m_current_event_id = event.id;
+        struct CurrentEventReset {
+            std::optional<EventId>& current_event_id;
+            ~CurrentEventReset() { current_event_id.reset(); }
+        } reset{m_current_event_id};
+        event.action(*this);
+    }
+
+    void _integrate_movement_to(TimePoint when, bool force) {
+        if (!m_movement_active) return;
+        if (when < m_last_movement_time)
+            throw std::logic_error("movement integration time moved backwards");
+        const Duration elapsed = when - m_last_movement_time;
+        m_last_movement_time = when;
+        if (elapsed > Duration::max() - m_pending_movement)
+            throw std::overflow_error("pending movement duration overflow");
+        m_pending_movement += elapsed;
+        const Duration threshold = m_config.minimum_movement_update;
+        if (m_pending_movement == Duration::zero() || (!force && m_pending_movement < threshold))
+            return;
+
+        const double seconds = std::chrono::duration<double>(m_pending_movement).count();
+        std::vector<std::optional<Position>> updates(m_devices.size());
+        for (std::size_t i = 0; i < m_devices.size(); ++i) {
+            const Position velocity = m_devices[i].velocity;
+            if (velocity.x == 0.0 && velocity.y == 0.0) continue;
+            const Position position = m_devices[i].position;
+            const Position next{position.x + velocity.x * seconds, position.y + velocity.y * seconds};
+            if (!std::isfinite(next.x) || !std::isfinite(next.y))
+                throw std::invalid_argument("movement produced non-finite position");
+            updates[i] = next;
+        }
+        m_pending_movement = Duration::zero();
+        for (std::size_t i = 0; i < updates.size(); ++i)
+            if (updates[i]) _set_position(DeviceHandle{i}, *updates[i]);
+    }
+
+    void _decide_movement_velocities(Duration dt) {
+        _integrate_movement_to(m_now, true);
+        const std::size_t count = m_devices.size();
+        std::vector<std::shared_ptr<MovementCallback>> callbacks;
+        callbacks.reserve(count);
+        for (const Device& device : m_devices) {
+            auto it = m_movement_callbacks.find(device.class_handle);
+            callbacks.push_back(it == m_movement_callbacks.end() ? nullptr : it->second);
+        }
+        std::vector<Position> velocities(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            if (!callbacks[i]) continue;
+            velocities[i] = (*callbacks[i])(*this, DeviceHandle{i}, dt, *m_devices[i].data);
+            if (!std::isfinite(velocities[i].x) || !std::isfinite(velocities[i].y))
+                throw std::invalid_argument("movement callback returned non-finite velocity");
+        }
+        for (std::size_t i = 0; i < count; ++i) m_devices[i].velocity = velocities[i];
+    }
+
     template <typename State, typename... Bindings>
-    DeviceHandle _add_device_instance(State initial_state, Bindings&&... bindings) {
+    DeviceHandle _add_device_instance(State initial_state, DeviceClassHandle class_handle, Bindings&&... bindings) {
         DeviceHandle handle{m_devices.size()};
         Device device;
         device.state = _make_state_storage(std::move(initial_state));
         device.state_type = std::type_index(typeid(State));
         device.state_type_name = std::string(detail::type_name<State>());
+        device.class_handle = class_handle;
         (_register_binding<State>(device, std::forward<Bindings>(bindings)), ...);
         m_devices.push_back(std::move(device));
         m_log.push_back(LogEntry{
@@ -576,8 +730,11 @@ private:
         std::unique_ptr<void, void (*)(void*)> state{nullptr, +[](void*) {}};
         std::type_index state_type{typeid(void)};
         std::string state_type_name;
+        DeviceClassHandle class_handle{};
         Position position{};
         bool has_position = false;
+        std::unique_ptr<std::any> data = std::make_unique<std::any>();
+        Position velocity{};
         std::unordered_map<std::type_index, std::vector<ErasedHandler>> handlers;
     };
 
@@ -614,8 +771,9 @@ private:
     }
 
     template <typename State, typename Tuple, std::size_t... I>
-    DeviceHandle _instantiate_device(State initial_state, const Tuple& bindings, std::index_sequence<I...>) {
-        return _add_device_instance(std::move(initial_state), std::get<I>(bindings)...);
+    DeviceHandle _instantiate_device(State initial_state, const Tuple& bindings, DeviceClassHandle class_handle,
+                                     std::index_sequence<I...>) {
+        return _add_device_instance(std::move(initial_state), class_handle, std::get<I>(bindings)...);
     }
 
     template <typename State>
@@ -747,6 +905,7 @@ private:
     }
 
     Config m_config;
+    std::mt19937_64 m_random;
     TimePoint m_now{};
     std::vector<Device> m_devices;
     std::priority_queue<ScheduledEvent, std::vector<ScheduledEvent>, ScheduledEventCompare> m_queue;
@@ -755,6 +914,12 @@ private:
     std::optional<EventId> m_current_event_id;
     std::vector<LogEntry> m_log;
     std::vector<TraceEntry> m_trace;
+    bool m_advancing = false;
+    bool m_movement_active = false;
+    TimePoint m_last_movement_time{};
+    Duration m_pending_movement{};
+    std::optional<TimePoint> m_force_movement_at;
+    std::map<DeviceClassHandle, std::shared_ptr<MovementCallback>> m_movement_callbacks;
 };
 
 inline Context::TimePoint Context::now() const {
