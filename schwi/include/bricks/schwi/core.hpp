@@ -11,6 +11,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <map>
@@ -100,6 +101,10 @@ struct LogEntry {
         BroadcastSent,
         PacketDelivered,
         PacketDropped,
+        PacketArrived,
+        PacketQueueOverflow,
+        PacketProcessingStarted,
+        PacketProcessingCompleted,
     };
 
     using TimePoint = std::chrono::steady_clock::time_point;
@@ -152,7 +157,13 @@ struct Config {
     RadioConfig radio{};
     std::uint64_t seed = 0;
     std::chrono::steady_clock::duration minimum_movement_update = std::chrono::steady_clock::duration::zero();
+    struct PacketProcessing {
+        std::chrono::steady_clock::duration arrival_to_start_delay{};
+        std::chrono::steady_clock::duration service_time{};
+        std::optional<std::size_t> capacity{};
+    } packet_processing{};
 };
+using PacketProcessingConfig = Config::PacketProcessing;
 
 namespace detail {
 template <typename T>
@@ -308,6 +319,7 @@ public:
     explicit Simulation(Config config = {}) : m_config(std::move(config)), m_random(m_config.seed) {
         if (m_config.minimum_movement_update < Duration::zero())
             throw std::invalid_argument("minimum movement update must be nonnegative");
+        _validate_packet_processing_config(m_config.packet_processing);
     }
 
     /** @brief Create an independent deterministic random stream for a simulation component. */
@@ -362,6 +374,19 @@ public:
     /** Access a device's simulation-owned callback data. */
     std::any& device_data(DeviceHandle handle) { return *_device_at(handle).data; }
     const std::any& device_data(DeviceHandle handle) const { return *_device_at(handle).data; }
+
+    /** Configure this device's FIFO receive-processing queue; changes require an empty queue. */
+    void set_packet_processing_config(DeviceHandle handle, PacketProcessingConfig config) {
+        _validate_packet_processing_config(config);
+        Device& device = _device_at(handle);
+        if (device.packet_outstanding != 0)
+            throw std::logic_error("cannot change packet processing config while packets are outstanding");
+        device.packet_processing = config;
+    }
+
+    [[nodiscard]] PacketProcessingConfig packet_processing_config(DeviceHandle handle) const {
+        return _device_at(handle).packet_processing;
+    }
 
     /** Advance through a finite horizon, including a partial final interval. */
     void run_for(Duration duration, Duration interval) {
@@ -633,6 +658,109 @@ private:
         ~AdvanceGuard() { advancing = false; }
     };
 
+    static void _validate_packet_processing_config(const PacketProcessingConfig& config) {
+        if (config.arrival_to_start_delay < Duration::zero() || config.service_time < Duration::zero())
+            throw std::invalid_argument("packet processing delays must be nonnegative");
+    }
+
+    static TimePoint _time_after(TimePoint time, Duration delay, const char* message) {
+        if (delay > TimePoint::max() - time) throw std::overflow_error(message);
+        return time + delay;
+    }
+
+    void _log_packet(LogEntry::Kind kind, DeviceHandle target, const PacketReceived& packet) {
+        m_log.push_back(LogEntry{
+            .kind = kind, .time = m_now, .source = packet.source, .target = target,
+            .rssi = packet.rssi, .payload_size = packet.payload.size(),
+            .position = std::nullopt,
+            .caused_by_event_id = m_current_event_id,
+        });
+    }
+
+    void _enqueue_packet(DeviceHandle target, const PacketReceived& packet) {
+        _log_packet(LogEntry::Kind::PacketArrived, target, packet);
+        bool overflow = false;
+        bool start_now = false;
+        bool schedule_start = false;
+        {
+            Device& device = _device_at(target);
+            if (device.packet_processing.capacity &&
+                device.packet_outstanding >= *device.packet_processing.capacity) {
+                overflow = true;
+            } else {
+                if (device.packet_outstanding == std::numeric_limits<std::size_t>::max())
+                    throw std::overflow_error("packet queue outstanding count overflow");
+                const TimePoint earliest_start = _time_after(m_now, device.packet_processing.arrival_to_start_delay,
+                                                             "packet start time overflow");
+                (void)_time_after(earliest_start, device.packet_processing.service_time,
+                                  "packet service completion time overflow");
+                device.packet_queue.push_back(QueuedPacket{packet, m_now});
+                ++device.packet_outstanding;
+                if (!device.packet_in_service && !device.packet_start_scheduled) {
+                    start_now = device.packet_processing.arrival_to_start_delay == Duration::zero();
+                    schedule_start = !start_now;
+                }
+            }
+        }
+        if (overflow) _log_packet(LogEntry::Kind::PacketQueueOverflow, target, packet);
+        else if (start_now) _begin_packet_processing(target);
+        else if (schedule_start) _schedule_packet_start(target);
+    }
+
+    void _schedule_packet_start(DeviceHandle target) {
+        Device& device = _device_at(target);
+        if (device.packet_start_scheduled || device.packet_in_service || device.packet_queue.empty()) return;
+        const TimePoint arrival = device.packet_queue.front().arrival;
+        const TimePoint ready = _time_after(arrival, device.packet_processing.arrival_to_start_delay,
+                                            "packet start time overflow");
+        const TimePoint start = std::max(m_now, ready);
+        device.packet_start_scheduled = true;
+        _schedule(start, TraceEntry::Kind::Action, target, typeid(PacketProcessingStartTag),
+                  std::string(detail::type_name<PacketProcessingStartTag>()),
+                  [target](Simulation& sim) {
+                      sim._device_at(target).packet_start_scheduled = false;
+                      sim._begin_packet_processing(target);
+                  });
+    }
+
+    void _begin_packet_processing(DeviceHandle target) {
+        PacketProcessingConfig processing;
+        QueuedPacket queued;
+        TimePoint service_end;
+        {
+            Device& device = _device_at(target);
+            if (device.packet_in_service || device.packet_queue.empty()) return;
+            processing = device.packet_processing;
+            service_end = _time_after(m_now, processing.service_time,
+                                      "packet service completion time overflow");
+            queued = std::move(device.packet_queue.front());
+            device.packet_queue.pop_front();
+            device.packet_in_service = true;
+        }
+        _log_packet(LogEntry::Kind::PacketProcessingStarted, target, queued.packet);
+        if (processing.service_time > Duration::zero()) {
+            _schedule(service_end, TraceEntry::Kind::Action, target, typeid(PacketProcessingCompleteTag),
+                      std::string(detail::type_name<PacketProcessingCompleteTag>()),
+                      [target, packet = queued.packet](Simulation& sim) { sim._complete_packet_processing(target, packet); });
+        }
+        try {
+            _dispatch_handlers(target, queued.packet);
+        } catch (...) {
+            if (processing.service_time == Duration::zero()) _complete_packet_processing(target, queued.packet);
+            throw;
+        }
+        if (processing.service_time == Duration::zero()) _complete_packet_processing(target, queued.packet);
+    }
+
+    void _complete_packet_processing(DeviceHandle target, const PacketReceived& packet) {
+        Device& device = _device_at(target);
+        if (!device.packet_in_service) return;
+        device.packet_in_service = false;
+        --device.packet_outstanding;
+        _log_packet(LogEntry::Kind::PacketProcessingCompleted, target, packet);
+        if (!device.packet_queue.empty()) _schedule_packet_start(target);
+    }
+
     void _run_until(TimePoint until) {
         while (!m_queue.empty() && m_queue.top().time <= until) _dispatch_next();
         m_now = std::max(m_now, until);
@@ -710,6 +838,7 @@ private:
         device.state_type = std::type_index(typeid(State));
         device.state_type_name = std::string(detail::type_name<State>());
         device.class_handle = class_handle;
+        device.packet_processing = m_config.packet_processing;
         (_register_binding<State>(device, std::forward<Bindings>(bindings)), ...);
         m_devices.push_back(std::move(device));
         m_log.push_back(LogEntry{
@@ -726,6 +855,13 @@ private:
         std::function<void(Context&, void*, const void*)> invoke;
     };
 
+    struct QueuedPacket {
+        PacketReceived packet;
+        TimePoint arrival{};
+    };
+    struct PacketProcessingStartTag {};
+    struct PacketProcessingCompleteTag {};
+
     struct Device {
         std::unique_ptr<void, void (*)(void*)> state{nullptr, +[](void*) {}};
         std::type_index state_type{typeid(void)};
@@ -735,7 +871,12 @@ private:
         bool has_position = false;
         std::unique_ptr<std::any> data = std::make_unique<std::any>();
         Position velocity{};
-        std::unordered_map<std::type_index, std::vector<ErasedHandler>> handlers;
+        PacketProcessingConfig packet_processing{};
+        std::deque<QueuedPacket> packet_queue;
+        std::size_t packet_outstanding = 0;
+        bool packet_in_service = false;
+        bool packet_start_scheduled = false;
+        std::unordered_map<std::type_index, std::vector<std::shared_ptr<ErasedHandler>>> handlers;
     };
 
     struct ScheduledEvent {
@@ -758,7 +899,7 @@ private:
         using DecayedBinding = std::decay_t<Binding>;
         using Event = typename DecayedBinding::event_type;
         auto& bucket = device.handlers[std::type_index(typeid(Event))];
-        bucket.push_back(ErasedHandler{
+        bucket.push_back(std::make_shared<ErasedHandler>(ErasedHandler{
             .invoke =
                 [fn = std::forward<Binding>(binding).fn](Context& ctx, void* erased_state, const void* erased_event) mutable {
                     static_assert(std::is_invocable_v<decltype(fn), Context&, State&, const Event&>,
@@ -767,7 +908,7 @@ private:
                     const Event& event = *static_cast<const Event*>(erased_event);
                     fn(ctx, state, event);
                 },
-        });
+        }));
     }
 
     template <typename State, typename Tuple, std::size_t... I>
@@ -813,14 +954,26 @@ private:
 
     template <typename Event>
     void _dispatch_to(DeviceHandle handle, const Event& event) {
-        Device& device = _device_at(handle);
-        auto it = device.handlers.find(std::type_index(typeid(Event)));
-        if (it == device.handlers.end())
-            return;
+        if constexpr (std::same_as<std::remove_cvref_t<Event>, PacketReceived>) {
+            _enqueue_packet(handle, event);
+        } else {
+            _dispatch_handlers(handle, event);
+        }
+    }
 
+    template <typename Event>
+    void _dispatch_handlers(DeviceHandle handle, const Event& event) {
+        const auto [state, handlers] = [&]() {
+            Device& device = _device_at(handle);
+            auto it = device.handlers.find(std::type_index(typeid(Event)));
+            if (it == device.handlers.end())
+                return std::pair<void*, std::vector<std::shared_ptr<ErasedHandler>>>{nullptr, {}};
+            return std::pair<void*, std::vector<std::shared_ptr<ErasedHandler>>>{device.state.get(), it->second};
+        }();
+        if (!state) return;
         Context ctx(*this, handle);
-        for (const ErasedHandler& handler : it->second)
-            handler.invoke(ctx, device.state.get(), &event);
+        for (const auto& handler : handlers)
+            handler->invoke(ctx, state, &event);
     }
 
     template <typename Event>

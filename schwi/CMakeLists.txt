@@ -25,5 +25,8 @@ if (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_executable(schwi_cpp_game examples/cpp_game.cpp)
     target_link_libraries(schwi_cpp_game PRIVATE schwi)
 
+    add_executable(schwi_packet_congestion examples/packet_congestion.cpp)
+    target_link_libraries(schwi_packet_congestion PRIVATE schwi)
+
     add_subdirectory(tests)
 endif()

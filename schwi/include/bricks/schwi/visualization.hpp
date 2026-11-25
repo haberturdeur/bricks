@@ -53,6 +53,14 @@ inline const char* log_kind_name(LogEntry::Kind kind) {
             return "PacketDelivered";
         case LogEntry::Kind::PacketDropped:
             return "PacketDropped";
+        case LogEntry::Kind::PacketArrived:
+            return "PacketArrived";
+        case LogEntry::Kind::PacketQueueOverflow:
+            return "PacketQueueOverflow";
+        case LogEntry::Kind::PacketProcessingStarted:
+            return "PacketProcessingStarted";
+        case LogEntry::Kind::PacketProcessingCompleted:
+            return "PacketProcessingCompleted";
     }
     return "Unknown";
 }
@@ -160,6 +168,10 @@ inline std::optional<DeviceHandle> exported_log_target(const LogEntry& entry) {
         case LogEntry::Kind::TargetedEventDispatched:
         case LogEntry::Kind::PacketDelivered:
         case LogEntry::Kind::PacketDropped:
+        case LogEntry::Kind::PacketArrived:
+        case LogEntry::Kind::PacketQueueOverflow:
+        case LogEntry::Kind::PacketProcessingStarted:
+        case LogEntry::Kind::PacketProcessingCompleted:
             return entry.target;
         default:
             return std::nullopt;
@@ -214,6 +226,16 @@ inline std::string visualization_json(const Simulation& sim, const Visualization
     detail::append_json_number(out, sim.m_config.radio.reachability_threshold);
     out += ",\"delivery_delay_ns\":";
     detail::append_json_number(out, detail::duration_count(sim.m_config.radio.delivery_delay));
+    out += "},\"packet_processing\":{";
+    out += "\"arrival_to_start_delay_ns\":";
+    detail::append_json_number(out, detail::duration_count(sim.m_config.packet_processing.arrival_to_start_delay));
+    out += ",\"service_time_ns\":";
+    detail::append_json_number(out, detail::duration_count(sim.m_config.packet_processing.service_time));
+    out += ",\"capacity\":";
+    if (sim.m_config.packet_processing.capacity)
+        detail::append_json_number(out, *sim.m_config.packet_processing.capacity);
+    else
+        out += "null";
     out += "}},\"devices\":[";
 
     for (std::size_t index = 0; index < sim.m_devices.size(); ++index) {
@@ -234,6 +256,16 @@ inline std::string visualization_json(const Simulation& sim, const Visualization
         } else {
             out += "null";
         }
+        out += ",\"packet_processing\":{\"arrival_to_start_delay_ns\":";
+        detail::append_json_number(out, detail::duration_count(device.packet_processing.arrival_to_start_delay));
+        out += ",\"service_time_ns\":";
+        detail::append_json_number(out, detail::duration_count(device.packet_processing.service_time));
+        out += ",\"capacity\":";
+        if (device.packet_processing.capacity)
+            detail::append_json_number(out, *device.packet_processing.capacity);
+        else
+            out += "null";
+        out += "}";
         out += "}";
     }
 

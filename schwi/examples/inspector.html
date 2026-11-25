@@ -633,7 +633,7 @@
                 if (item.kind === "GlobalEvent") return "trace-global";
                 return "trace-action";
             }
-            if (item.kind === "PacketDropped") return "log-drop";
+            if (item.kind === "PacketDropped" || item.kind === "PacketQueueOverflow") return "log-drop";
             if (item.kind === "PacketDelivered") return "log-delivery";
             return "";
         }
@@ -669,7 +669,7 @@
         }
 
         function preferredInitialSelection(data) {
-            const preferredKinds = new Set(["PacketDelivered", "PacketDropped", "BroadcastSent"]);
+            const preferredKinds = new Set(["PacketDelivered", "PacketDropped", "PacketQueueOverflow", "PacketProcessingStarted", "BroadcastSent"]);
             return data.merged.find((item) => preferredKinds.has(item.kind))
                 || data.merged.find((item) => item.stream === "trace")
                 || data.merged[0]
@@ -726,6 +726,7 @@
 
         function renderMetrics() {
             const drops = state.data.log.filter((entry) => entry.kind === "PacketDropped").length;
+            const queueOverflows = state.data.log.filter((entry) => entry.kind === "PacketQueueOverflow").length;
             const deliveries = state.data.log.filter((entry) => entry.kind === "PacketDelivered").length;
             refs.metrics.innerHTML = [
                 metricCard("Devices", state.data.devices.length),
@@ -733,7 +734,10 @@
                 metricCard("Log entries", state.data.log.length),
                 metricCard("Deliveries", deliveries),
                 metricCard("Drops", drops),
-                metricCard("Delay", ns(state.data.config.radio.delivery_delay_ns))
+                metricCard("Queue overflows", queueOverflows),
+                metricCard("Radio delay", ns(state.data.config.radio.delivery_delay_ns)),
+                metricCard("Processing lag", ns(state.data.config.packet_processing?.arrival_to_start_delay_ns ?? 0)),
+                metricCard("Service time", ns(state.data.config.packet_processing?.service_time_ns ?? 0))
             ].join("");
         }
 

@@ -25,6 +25,14 @@ inline const char* log_kind_name(LogEntry::Kind kind) {
             return "PacketDelivered";
         case LogEntry::Kind::PacketDropped:
             return "PacketDropped";
+        case LogEntry::Kind::PacketArrived:
+            return "PacketArrived";
+        case LogEntry::Kind::PacketQueueOverflow:
+            return "PacketQueueOverflow";
+        case LogEntry::Kind::PacketProcessingStarted:
+            return "PacketProcessingStarted";
+        case LogEntry::Kind::PacketProcessingCompleted:
+            return "PacketProcessingCompleted";
     }
     return "Unknown";
 }
@@ -65,10 +73,16 @@ inline void print_log(const Simulation& sim, std::ostream& out) {
             << " source=" << entry.source.value;
         if (entry.kind == LogEntry::Kind::TargetedEventDispatched ||
             entry.kind == LogEntry::Kind::PacketDelivered ||
-            entry.kind == LogEntry::Kind::PacketDropped) {
+            entry.kind == LogEntry::Kind::PacketDropped ||
+            entry.kind == LogEntry::Kind::PacketArrived ||
+            entry.kind == LogEntry::Kind::PacketQueueOverflow ||
+            entry.kind == LogEntry::Kind::PacketProcessingStarted ||
+            entry.kind == LogEntry::Kind::PacketProcessingCompleted) {
             out << " target=" << entry.target.value;
         }
-        if (entry.kind == LogEntry::Kind::PacketDelivered || entry.kind == LogEntry::Kind::PacketDropped) {
+        if (entry.kind == LogEntry::Kind::PacketDelivered || entry.kind == LogEntry::Kind::PacketDropped ||
+            entry.kind == LogEntry::Kind::PacketArrived || entry.kind == LogEntry::Kind::PacketQueueOverflow ||
+            entry.kind == LogEntry::Kind::PacketProcessingStarted || entry.kind == LogEntry::Kind::PacketProcessingCompleted) {
             out << " rssi=" << entry.rssi;
         }
         if (entry.payload_size != 0) {

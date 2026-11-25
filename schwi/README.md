@@ -322,3 +322,57 @@ cmake -S schwi -B /tmp/schwi-build
 cmake --build /tmp/schwi-build --target schwi_cpp_game
 cd /tmp && /tmp/schwi-build/schwi_cpp_game 42
 ```
+
+## Packet processing and congestion
+
+Packet lifecycle logs distinguish `PacketArrived`, `PacketProcessingStarted`,
+`PacketProcessingCompleted`, and `PacketQueueOverflow`; radio reachability drops
+remain `PacketDropped`. Trace entries show the scheduled packet arrival and any
+delayed start or service-completion actions. Inline zero-delay processing runs
+inside the arrival event and has no separate scheduled trace item.
+
+`Config::packet_processing` supplies default per-device settings; override a
+device with `set_packet_processing_config`. `arrival_to_start_delay` sets the
+minimum time from arrival to work start. `service_time` holds the worker after
+the handler begins. Backlogged packets start at the later of their own
+arrival-plus-delay and the previous service completion, so delay overlaps time
+already spent busy. Other scheduled events continue while a worker is busy; the
+service time delays only subsequent packet starts for that device. Each device
+has an independent FIFO.
+
+```cpp
+Config config;
+config.packet_processing = {
+    .arrival_to_start_delay = 10ms,
+    .service_time = 25ms,
+    .capacity = 8,
+};
+Simulation sim(config);
+auto receiver_class = sim.add_device_class([] { return 0; });
+auto receiver = sim.add_device(receiver_class);
+sim.set_packet_processing_config(receiver, {.service_time = 50ms, .capacity = 3});
+```
+
+`capacity` is the maximum outstanding count, including the packet in service.
+`std::nullopt` means unbounded, and zero rejects every packet. Full queues use
+drop-tail and log `PacketQueueOverflow`, distinct from radio `PacketDropped`.
+Configuration changes are rejected while any packet is queued or in service.
+Both radio-delivered packets and direct `sim.at(..., device, PacketReceived{...})`
+events use this queue. Handlers run when work starts, not when the packet arrives
+or finishes. If a handler throws, its packet is consumed; configured service time
+still elapses before the worker is released, and the exception aborts that run.
+
+With zero delay, zero service, and unlimited capacity, handling stays inline at
+the arrival event to preserve existing event ordering. Lifecycle logs distinguish
+arrival, processing start/completion, and queue overflow. Trace entries include
+packet arrival and scheduled delayed starts/service completions. Inline lifecycle
+stages are in the log and reference their arrival event; they are not separate
+scheduled trace entries.
+
+Run the burst example to see the first packet wait for its start delay, the next
+packet wait behind service, and the third overflow the capacity:
+
+```sh
+cmake --build /tmp/schwi-build --target schwi_packet_congestion
+/tmp/schwi-build/schwi_packet_congestion
+```

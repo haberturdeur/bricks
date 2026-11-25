@@ -40,11 +40,11 @@ public:
     }
 
     void bind(bricks::schwi::Context& ctx) {
-        m_ctx = &ctx;
+        m_ctx.emplace(ctx);
     }
 
     void send(TransportPacket<Address> packet) {
-        assert(m_ctx != nullptr);
+        assert(m_ctx.has_value());
 
         std::vector<std::byte> payload(k_header_size + packet.payload.size());
         payload[0] = static_cast<std::byte>(packet.source.value);
@@ -85,7 +85,7 @@ private:
     static constexpr std::size_t k_header_size = 2 + sizeof(std::uint32_t);
 
     Address m_self{};
-    bricks::schwi::Context* m_ctx = nullptr;
+    std::optional<bricks::schwi::Context> m_ctx;
     TransportReceiveCallback<Address> m_callback;
 };
 
