@@ -12,6 +12,18 @@ target_include_directories(schwi INTERFACE
     $<INSTALL_INTERFACE:include>
 )
 
+option(SCHWI_WITH_NS3 "Build the optional ns-3 3.44 Wi-Fi ESP-NOW radio backend" OFF)
+if (SCHWI_WITH_NS3)
+    find_package(ns3 3.44 EXACT REQUIRED COMPONENTS core network mobility propagation wifi)
+    add_library(schwi_ns3 STATIC src/ns3_radio.cpp)
+    add_library(bricks::schwi_ns3 ALIAS schwi_ns3)
+    target_link_libraries(schwi_ns3 PUBLIC schwi PRIVATE
+        ns3::core ns3::network ns3::mobility ns3::propagation ns3::wifi)
+    if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(schwi_ns3 PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+endif()
+
 if (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     enable_testing()
     add_executable(schwi_visualization_export
@@ -27,6 +39,11 @@ if (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 
     add_executable(schwi_packet_congestion examples/packet_congestion.cpp)
     target_link_libraries(schwi_packet_congestion PRIVATE schwi)
+
+    if (SCHWI_WITH_NS3)
+        add_executable(schwi_ns3_radio examples/ns3_radio.cpp)
+        target_link_libraries(schwi_ns3_radio PRIVATE schwi_ns3)
+    endif()
 
     add_subdirectory(tests)
 endif()

@@ -222,10 +222,15 @@ inline std::string visualization_json(const Simulation& sim, const Visualization
     std::size_t next_event_key = 0;
 
     out += "{\"format\":\"bricks.schwi.visualization\",\"schema_version\":1,\"time_unit_ns\":1,\"config\":{\"radio\":{";
-    out += "\"reachability_threshold\":";
-    detail::append_json_number(out, sim.m_config.radio.reachability_threshold);
-    out += ",\"delivery_delay_ns\":";
-    detail::append_json_number(out, detail::duration_count(sim.m_config.radio.delivery_delay));
+    if (sim.m_radio_backend) {
+        out += "\"backend\":";
+        detail::append_json_string(out, std::string(sim.radio_backend_name()));
+    } else {
+        out += "\"reachability_threshold\":";
+        detail::append_json_number(out, sim.m_config.radio.reachability_threshold);
+        out += ",\"delivery_delay_ns\":";
+        detail::append_json_number(out, detail::duration_count(sim.m_config.radio.delivery_delay));
+    }
     out += "},\"packet_processing\":{";
     out += "\"arrival_to_start_delay_ns\":";
     detail::append_json_number(out, detail::duration_count(sim.m_config.packet_processing.arrival_to_start_delay));

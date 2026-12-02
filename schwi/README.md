@@ -376,3 +376,176 @@ packet wait behind service, and the third overflow the capacity:
 cmake --build /tmp/schwi-build --target schwi_packet_congestion
 /tmp/schwi-build/schwi_packet_congestion
 ```
+
+## Optional ns-3 radio backend
+
+For Wi-Fi channel access, packet airtime, collisions, and interference, enable
+the separately linked ns-3 backend. The default build still uses the original
+RSSI/threshold model and does not find, download, or link ns-3. The umbrella header
+does not include ns-3.
+
+Install ns-3 **3.44** separately with its Wi-Fi, mobility, and propagation modules.
+The tested tag resolves to commit
+`43dce6710b8df69685e3479c1d33a571dda714ea`. With Git, CMake, Ninja, and a C++20
+compiler installed:
+
+```sh
+git clone --branch ns-3.44 --depth 1 \
+  https://github.com/nsnam/ns-3-dev-git.git /tmp/ns3-source
+cmake -S /tmp/ns3-source -B /tmp/ns3-build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Debug \
+  -DCMAKE_INSTALL_PREFIX=/tmp/ns3-install \
+  '-DNS3_ENABLED_MODULES=wifi;mobility;propagation' \
+  -DNS3_EXAMPLES=OFF -DNS3_TESTS=OFF \
+  -DNS3_ASSERT=ON -DNS3_LOG=ON
+cmake --build /tmp/ns3-build --parallel 4
+cmake --install /tmp/ns3-build
+```
+
+Then, from this repository's root, point Schwi at that installation:
+
+```sh
+cmake -S schwi -B /tmp/schwi-with-ns3-build \
+  -DCMAKE_BUILD_TYPE=Debug \
+  -DSCHWI_WITH_NS3=ON \
+  -DCMAKE_PREFIX_PATH=/tmp/ns3-install
+cmake --build /tmp/schwi-with-ns3-build
+ctest --test-dir /tmp/schwi-with-ns3-build --output-on-failure
+```
+
+Consumers opt into the additional target and header:
+
+```cmake
+target_link_libraries(your_target PRIVATE bricks::schwi_ns3)
+```
+
+```cpp
+#include <bricks/schwi.hpp>
+#include <bricks/schwi/ns3_radio.hpp>
+
+bricks::schwi::Simulation sim({
+    .seed = 42,
+    .radio_backend_factory = bricks::schwi::ns3_radio(),
+});
+```
+
+Existing device definitions and `ctx.broadcast(...)` calls work with either
+backend. Positions are meters. The optional backend defaults to
+`Ns3RadioMode::EspNow`: it serializes unencrypted ESP-NOW broadcast action frames
+and submits them to
+ns-3's original Wi-Fi MAC queue, DCF channel access/backoff, frame exchange, and
+`YansWifiPhy` reception machinery. The profile uses 2.4 GHz, 802.11b, 1 Mbps, and a
+long preamble. ns-3 determines packet duration, interference from overlapping
+signals, and modulation-dependent decoding.
+It replaces the legacy `RadioConfig` RSSI callback, reachability threshold, and
+fixed delivery delay. Successful PHY receptions enter Schwi's normal packet
+processing queue, so application processing delay and overflow remain independent
+of radio loss.
+
+`BroadcastSent` records the application broadcast request/enqueue time; actual
+transmission can start later after MAC contention. `PacketDelivered` records
+successful reception completion. A MAC queue discard logs `PacketDropped` with
+null RSSI because no signal was transmitted.
+
+Pass `Ns3RadioConfig` to `ns3_radio(...)` to change channel, transmit power,
+receiver noise figure/sensitivity, ESP-NOW version, or the ns-3 random run.
+Defaults are channel 1, 20 dBm transmit power, 7 dB noise figure, and -101 dBm
+sensitivity. ESP-NOW v2 is the default, with a 1470-byte application payload
+limit; select `EspNowVersion::V1` for the 250-byte limit. The on-air body includes
+the vendor action category, Espressif OUI, random field, and versioned vendor
+information elements. V2 splits the payload into elements of at most 250 bytes
+inside **one** action frame. Modeled airtime includes these bytes plus the
+24-byte management header and 4-byte FCS.
+
+Broadcasts use upstream MAC collision avoidance, so overlapping application
+requests do not necessarily overlap on air. This does not guarantee delivery:
+senders sensing an idle channel at the same instant can still collide.
+Group-addressed frames have no receiver ACK or ACK-driven retries; application
+acknowledgments remain application traffic.
+This is an ESP-NOW frame adapter over ns-3's Wi-Fi model, not Espressif's binary
+driver or a board emulator. Driver-specific queues, contention settings, and
+scheduling are model assumptions. `YansWifiPhy` models Wi-Fi interference on the
+configured channel; it does not add other technologies or adjacent-channel interference.
+Use hardware measurements to calibrate parameters before drawing range or
+reliability conclusions.
+
+For controlled reference experiments, select `Ns3RadioMode::PhyOnly`. That mode
+bypasses MAC carrier sensing/backoff and serializes only each sender's own FIFO.
+It uses a synthetic action body with configurable `frame_overhead_bytes`
+(default 15); payload plus this overhead must fit 2304 bytes. That setting applies
+only to `PhyOnly`, not to actual ESP-NOW serialization. See
+[the ESP-NOW/Wi-Fi model notes](docs/esp-now-wifi-model.md) for wire layout,
+upstream integration points, and accuracy limits.
+
+Schwi merges its event queue with ns-3's queue rather than advancing either
+simulator past pending work in the other. At equal timestamps, Schwi application
+events run before radio events. `run_until` and `run_for` therefore retain pending
+radio work, and receive handlers can broadcast again without nesting simulator
+runs. A fixed seed and device/setup order reproduce a run. ns-3's simulator is
+process-global: only one ns-3-backed Schwi simulation may be alive at a time;
+destroy it before starting another. Default Schwi simulations remain independent.
+A `Simulation` has a stable address and cannot be copied or moved because
+scheduled actions refer to it.
+
+The example exports four runs: staggered sends, overlapping requests with carrier
+sensing, overlapping requests at hidden terminals, and forced simultaneous
+transmission with the PHY-only mode:
+
+```sh
+cmake --build /tmp/schwi-with-ns3-build --target schwi_ns3_radio
+cd /tmp
+/tmp/schwi-with-ns3-build/schwi_ns3_radio
+```
+
+The carrier-visible case demonstrates MAC collision avoidance; the hidden-terminal
+and PHY-only cases show why competing transmissions can still be lost. The
+exported JSON files include the selected backend name for inspection.
+With the example's fixed seed and profile, received counts are `2/2` staggered,
+`2/2` carrier-visible, `1/2` hidden-terminal, and `0/2` forced PHY-only overlap.
+
+### Comparing the original radio and ESP-NOW
+
+Run the same scenarios against both backends:
+
+```sh
+/tmp/schwi-with-ns3-build/tests/schwi_radio_comparison_tests
+```
+
+Both runs use seed 42, two senders 20 meters apart, a receiver halfway between
+them, default radio settings, and 1470-byte application payloads. Results with
+ns-3 3.44:
+
+| Delivery assertion | Original radio | ESP-NOW MAC/PHY |
+| --- | --- | --- |
+| Two isolated packets arrive within 100 ms | PASS: 2/2 | PASS: 2/2 |
+| Two requests 100 microseconds apart arrive within 1 ms | PASS: 2/2 | FAIL: 0/2 |
+| Two simultaneous requests both arrive within 100 ms | PASS: 2/2 | FAIL: 0/2 |
+| A 40-packet burst arrives within 100 ms | PASS: 40/40 | FAIL: 6/40 |
+
+The original radio independently delivers every above-threshold packet after
+1 ns, regardless of packet size or other transmissions. The ESP-NOW model needs
+over 12 ms of airtime per frame at this payload size, plus channel access time.
+Simultaneous access can collide, and bursts occupy the channel for substantial
+time. Exact collision counts depend on the seed, geometry, traffic and profile;
+the 100 ms burst count describes progress by that deadline, not eventual loss.
+
+To demonstrate actual test failures, run the **same assertions** against either
+backend:
+
+```sh
+/tmp/schwi-with-ns3-build/tests/schwi_radio_comparison_tests --legacy-contract original
+# All four assertions pass; exit status 0.
+/tmp/schwi-with-ns3-build/tests/schwi_radio_comparison_tests --legacy-contract esp-now
+# The control passes and three assertions fail; exit status 1 (intentional).
+```
+
+These are newly added tests exposing assumptions accepted by the original model;
+they are not historical regressions in the existing default-radio tests. Normal
+CTest runs verify the paired outcomes and remain green. The enabled build passes
+9/9 suites; the build without ns-3 passes 6/6.
+
+The adapter links the installed upstream libraries; it does not vendor ns-3
+source. ns-3 is GPLv2, so distributing an executable linked with it carries GPL
+obligations. The ordinary Schwi target remains MIT-licensed. See
+[the integration notes](docs/radio-model-research.md) for modeling limits and
+validation details.

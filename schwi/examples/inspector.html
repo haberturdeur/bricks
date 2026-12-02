@@ -735,7 +735,9 @@
                 metricCard("Deliveries", deliveries),
                 metricCard("Drops", drops),
                 metricCard("Queue overflows", queueOverflows),
-                metricCard("Radio delay", ns(state.data.config.radio.delivery_delay_ns)),
+                state.data.config.radio.backend
+                    ? metricCard("Radio model", escapeHtml(state.data.config.radio.backend))
+                    : metricCard("Radio delay", ns(state.data.config.radio.delivery_delay_ns)),
                 metricCard("Processing lag", ns(state.data.config.packet_processing?.arrival_to_start_delay_ns ?? 0)),
                 metricCard("Service time", ns(state.data.config.packet_processing?.service_time_ns ?? 0))
             ].join("");

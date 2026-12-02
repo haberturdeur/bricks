@@ -150,6 +150,37 @@ struct RadioConfig {
     std::chrono::steady_clock::duration delivery_delay = std::chrono::nanoseconds{1};
 };
 
+/** A completed reception reported by an optional radio implementation. */
+struct RadioOutcome {
+    DeviceHandle source{};
+    DeviceHandle target{};
+    double rssi = 0.0;
+    std::vector<std::byte> payload;
+    bool received = false;
+};
+
+/**
+ * Optional radio implementation sharing the simulation's timeline.
+ *
+ * Transmissions are submitted at absolute simulation times. Position changes
+ * must be visible to the next dispatch, including events already pending at that
+ * timestamp. next_event_time() includes every pending radio operation;
+ * dispatch_next() executes exactly one.
+ * Reports are synchronous with that dispatch, never from another thread.
+ * Schwi application events precede radio events at the same timestamp.
+ */
+class RadioBackend {
+public:
+    using TimePoint = std::chrono::steady_clock::time_point;
+    virtual ~RadioBackend() = default;
+    virtual void initialize(std::uint64_t seed, std::function<void(RadioOutcome)> report) = 0;
+    virtual void set_position(TimePoint time, DeviceHandle device, Position position) = 0;
+    virtual void transmit(TimePoint time, DeviceHandle source, std::vector<std::byte> payload) = 0;
+    [[nodiscard]] virtual std::optional<TimePoint> next_event_time() const = 0;
+    virtual void dispatch_next() = 0;
+    [[nodiscard]] virtual std::string_view name() const = 0;
+};
+
 /**
  * @brief Top-level simulation configuration.
  */
@@ -162,6 +193,8 @@ struct Config {
         std::chrono::steady_clock::duration service_time{};
         std::optional<std::size_t> capacity{};
     } packet_processing{};
+    // Empty selects the original RSSI/threshold radio, without any extra work.
+    std::function<std::unique_ptr<RadioBackend>()> radio_backend_factory{};
 };
 using PacketProcessingConfig = Config::PacketProcessing;
 
@@ -320,7 +353,21 @@ public:
         if (m_config.minimum_movement_update < Duration::zero())
             throw std::invalid_argument("minimum movement update must be nonnegative");
         _validate_packet_processing_config(m_config.packet_processing);
+        if (m_config.radio_backend_factory) {
+            m_radio_backend = m_config.radio_backend_factory();
+            if (!m_radio_backend)
+                throw std::invalid_argument("radio backend factory returned null");
+            m_radio_backend->initialize(m_config.seed, [this](RadioOutcome outcome) {
+                _report_radio_outcome(std::move(outcome));
+            });
+        }
     }
+
+    // Scheduled actions and backend callbacks refer to this simulation's address.
+    Simulation(const Simulation&) = delete;
+    Simulation& operator=(const Simulation&) = delete;
+    Simulation(Simulation&&) = delete;
+    Simulation& operator=(Simulation&&) = delete;
 
     /** @brief Create an independent deterministic random stream for a simulation component. */
     [[nodiscard]] std::mt19937_64 make_random_engine() {
@@ -472,7 +519,7 @@ public:
      */
     void run() {
         AdvanceGuard guard(m_advancing);
-        while (!m_queue.empty()) _dispatch_next();
+        while (_next_event_time()) _dispatch_next();
     }
 
     /**
@@ -610,6 +657,8 @@ public:
 private:
     void _set_position(DeviceHandle handle, Position position) {
         Device& device = _device_at(handle);
+        if (m_radio_backend)
+            m_radio_backend->set_position(m_now, handle, position);
         device.position = position;
         device.has_position = true;
         m_log.push_back(LogEntry{
@@ -628,6 +677,11 @@ public:
      */
     [[nodiscard]] Position position(DeviceHandle handle) const {
         return _device_at(handle).position;
+    }
+
+    /** Name of the selected radio implementation, including the default path. */
+    [[nodiscard]] std::string_view radio_backend_name() const {
+        return m_radio_backend ? m_radio_backend->name() : "rssi-threshold";
     }
 
     /**
@@ -762,13 +816,57 @@ private:
     }
 
     void _run_until(TimePoint until) {
-        while (!m_queue.empty() && m_queue.top().time <= until) _dispatch_next();
+        while (true) {
+            const auto next = _next_event_time();
+            if (!next || *next > until) break;
+            _dispatch_next();
+        }
         m_now = std::max(m_now, until);
         if (m_movement_active)
             _integrate_movement_to(m_now, m_force_movement_at && *m_force_movement_at == m_now);
     }
 
+    [[nodiscard]] std::optional<TimePoint> _next_event_time() const {
+        auto next = m_radio_backend ? m_radio_backend->next_event_time() : std::nullopt;
+        if (next && *next < m_now)
+            throw std::logic_error("radio backend scheduled an event in the past");
+        if (!m_queue.empty() && (!next || m_queue.top().time <= *next))
+            next = m_queue.top().time;
+        return next;
+    }
+
+    struct RadioBackendEvent {};
+
+    void _dispatch_radio(TimePoint time) {
+        m_now = time;
+        if (m_movement_active)
+            _integrate_movement_to(m_now, m_force_movement_at && *m_force_movement_at == m_now);
+        const EventId id = m_next_event_id++;
+        m_trace.push_back(TraceEntry{
+            .id = id,
+            .parent_id = std::nullopt,
+            .time = time,
+            .kind = TraceEntry::Kind::Action,
+            .target = std::nullopt,
+            .event_type = std::type_index(typeid(RadioBackendEvent)),
+            .event_type_name = "RadioBackendEvent",
+        });
+        m_current_event_id = id;
+        struct CurrentEventReset {
+            std::optional<EventId>& current_event_id;
+            ~CurrentEventReset() { current_event_id.reset(); }
+        } reset{m_current_event_id};
+        m_radio_backend->dispatch_next();
+    }
+
     void _dispatch_next() {
+        if (m_radio_backend) {
+            const auto radio_time = m_radio_backend->next_event_time();
+            if (radio_time && (m_queue.empty() || *radio_time < m_queue.top().time)) {
+                _dispatch_radio(*radio_time);
+                return;
+            }
+        }
         ScheduledEvent event = std::move(const_cast<ScheduledEvent&>(m_queue.top()));
         m_queue.pop();
         m_now = event.time;
@@ -996,6 +1094,11 @@ private:
         if (!sender.has_position)
             return;
 
+        if (m_radio_backend) {
+            m_radio_backend->transmit(m_now, source, std::move(payload));
+            return;
+        }
+
         for (std::size_t index = 0; index < m_devices.size(); ++index) {
             DeviceHandle target{index};
             if (target == source)
@@ -1045,6 +1148,25 @@ private:
         return m_config.radio.rssi_from_distance(distance);
     }
 
+    void _report_radio_outcome(RadioOutcome outcome) {
+        (void)_device_at(outcome.source);
+        (void)_device_at(outcome.target);
+        m_log.push_back(LogEntry{
+            .kind = outcome.received ? LogEntry::Kind::PacketDelivered : LogEntry::Kind::PacketDropped,
+            .time = m_now,
+            .source = outcome.source,
+            .target = outcome.target,
+            .rssi = outcome.rssi,
+            .payload_size = outcome.payload.size(),
+            .position = std::nullopt,
+            .caused_by_event_id = m_current_event_id,
+        });
+        if (outcome.received)
+            at(m_now, outcome.target, PacketReceived{
+                .source = outcome.source, .rssi = outcome.rssi, .payload = std::move(outcome.payload),
+            });
+    }
+
     Device& _device_at(DeviceHandle handle) {
         if (handle.value >= m_devices.size())
             throw std::out_of_range("invalid device handle");
@@ -1073,6 +1195,8 @@ private:
     Duration m_pending_movement{};
     std::optional<TimePoint> m_force_movement_at;
     std::map<DeviceClassHandle, std::shared_ptr<MovementCallback>> m_movement_callbacks;
+    // Destroy the backend before queues and state used by its report callback.
+    std::unique_ptr<RadioBackend> m_radio_backend;
 };
 
 inline Context::TimePoint Context::now() const {
