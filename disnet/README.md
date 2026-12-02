@@ -1,5 +1,7 @@
 # Disnet
 
+[Feature behaviour and design rationale](docs/README.md).
+
 Low-level message transport and mesh-routing primitives.
 
 The current tree provides:

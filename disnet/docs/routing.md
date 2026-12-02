@@ -1,0 +1,31 @@
+# Mesh routing
+
+Devices can communicate beyond one radio hop using either bounded flooding or
+HWMP-style routes. Both wrap a transport; neither is a promise of application
+exactly-once delivery.
+
+[`Flood`](../include/bricks/disnet/flood.hpp) adds a TTL byte, suppresses recently
+seen source/sequence pairs, delivers packets addressed locally or to broadcast,
+and forwards eligible traffic with decremented TTL. Its payload capacity is the
+underlying transport capacity minus its header. Oversized sends are dropped.
+
+[`Hwmp`](../include/bricks/disnet/hwmp.hpp) discovers routes through PREQ/PREP,
+optionally emits proactive root announcements, invalidates routes with PERR,
+and queues bounded pending traffic during discovery. `Config` controls TTLs,
+root mode, intermediate replies, queue limits, route lifetime and retry interval.
+The clock is a template parameter, allowing tests to drive route expiry and
+retries. Header space reduces application payload capacity. Cleanup/discovery retry work is driven by API traffic rather than a background
+timer; callers explicitly invoke `announce_root` for proactive announcements.
+
+Flooding trades repeated transmissions for a simple forwarding policy. HWMP adds
+route state, expiry and discovery traffic to avoid flooding every data packet.
+Those trade-offs follow from the algorithms; an owner decision choosing one for
+a particular deployment is not recorded. This is HWMP-style routing rather than
+a claim of full IEEE mesh interoperability. It belongs to the generic rewrite
+in commit `ebf9061`, separate from `disnet_old`.
+
+The [host suite](../test/CMakeLists.txt) covers protocol handling, route lifecycle,
+errors/deduplication, and reactive/root scenarios in Schwi. Configure with
+`cmake -S disnet/test -B /tmp/disnet-doc-check`, build, then run CTest there.
+Simulation validates routing decisions under the selected model; hardware radio
+behaviour requires separate bench evidence.

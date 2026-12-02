@@ -1,5 +1,7 @@
 # mfrc522
 
+[Feature behaviour and design rationale](docs/README.md).
+
 MFRC522 ESP-IDF component with software-SPI transport and typed 32-bit record sessions.
 
 ## State API

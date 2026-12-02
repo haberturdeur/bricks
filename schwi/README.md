@@ -1,5 +1,7 @@
 # Schwi
 
+[Feature behaviour and design rationale](docs/README.md).
+
 Host-side discrete-event simulation for small networks of stateful devices.
 
 `schwi` is a header-only C++20 library. Devices hold arbitrary state, react to
