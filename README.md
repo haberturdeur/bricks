@@ -10,6 +10,7 @@ A collection of **ESP-IDF/C++ components** and support packages for various proj
 - **events** - Typed wrapper around ESP-IDF event loop APIs (`esp_event`) for safer C++ event dispatch.
 - **exceptions** - Exception helpers for ESP-IDF, including traced exceptions and IDF error-to-exception conversion.
 - **glaze** - ESP-IDF wrapper/component packaging for upstream `glaze`.
+- **mjaculus** - Jaculus-compatible C++ scripting layer backed by mQuickJS, for ESP-IDF and the host.
 - **schwi** - Header-only host-side discrete-event network simulator with trace/log + visualization export.
 - **utility** - Shared header-only utilities, including compile-time packed wire-size calculation.
 
@@ -25,6 +26,7 @@ Feature behaviour and rationale live in each component's own `docs/` folder.
 | Events | [Typed event dispatch](events/docs/README.md) |
 | Exceptions | [ESP-IDF exception reporting](exceptions/docs/README.md) |
 | MFRC522 | [Typed card storage](mfrc522/docs/README.md) |
+| mJaculus | [Script engine](mjaculus/docs/README.md) |
 | Schwi | [Simulation, movement, congestion, radio and inspection](schwi/docs/README.md) |
 | TET | [Implemented game runtime and build tool](tet/docs/README.md) |
 | Utility | [Serialization, wire sizes and type lists](utility/docs/README.md) |

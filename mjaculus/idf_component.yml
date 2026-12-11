@@ -1,0 +1,3 @@
+description: Jaculus-compatible C++ scripting component backed by mQuickJS
+dependencies:
+  idf: ">=5.0"
