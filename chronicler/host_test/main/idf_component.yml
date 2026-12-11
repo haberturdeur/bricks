@@ -3,5 +3,3 @@ dependencies:
     path: ../..
   rapidcheck:
     path: ../components/rapidcheck
-  haberturdeur/exceptions:
-    path: ../../../exceptions

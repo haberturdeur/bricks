@@ -236,6 +236,14 @@ fits: a record must also fit within a sector after its header and record overhea
 Entries do not span sectors. The CRC8 detects corruption/torn writes under this
 format; it is not a cryptographic integrity guarantee.
 
+**Flash is read a sector at a time** where a whole sector is wanted, in loading one and in `iterate`: a read of one byte
+costs about as much as one of a hundred (some 40 us on an ESP32-S3), and a record took several. Finding one record
+(`_locate_record`) still walks its sector forward from the last one found, so reading records one by one is cheap only in
+order, oldest first. `entry_id` reads a passed-over sector's header alone, so that a search by id does not load every sector.
+Measured on an ESP32-S3 (2026-12-11, at 160 MHz): an application that goes over its journal several times at boot took
+6.95 s from `app_main` to ready at 343 records before, when newest-first iteration walked each sector from its start again
+for every record, and 0.41 s at about 2,100 after.
+
 ## Validation
 
 [`test_apps/main/main.cpp`](../test_apps/main/main.cpp) contains Unity integration
@@ -244,3 +252,10 @@ under the ESP-IDF host-test setup, with RapidCheck support. The host project is
 an IDF project rather than a plain standalone CMake test. The
 [example app](../example/README.md) shows append/read/sync usage. Host-model
 results and actual flash power-loss behaviour require distinct evidence.
+
+[`host_flash/`](../host_flash/esp_partition.h) stands in for `esp_partition` on the
+host, so that a program using Chronicler builds and runs there without ESP-IDF:
+compile `chronicler.cpp` with `include/` and `host_flash/` on the include path. An
+`esp_partition_t` is a byte array that programs as NOR flash does (writes only clear
+bits, erases go by the sector); it can fail a chosen write or erase, cut the power
+before one, and counts reads and bytes written. It is not for the target.

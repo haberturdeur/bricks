@@ -9,6 +9,7 @@
 #include <optional>
 #include <span>
 #include <limits>
+#include <vector>
 
 namespace bricks::chronicler::detail {
 
@@ -48,22 +49,6 @@ private:
         uint8_t crc = _crc8_seed_for_length(length);
         for (auto byte : payload)
             crc = _crc8_update(crc, byte);
-        return crc;
-    }
-
-    uint8_t _crc8_compute_flash(std::uint16_t length, std::size_t payload_offset) const {
-        uint8_t crc = _crc8_seed_for_length(length);
-        std::array<std::uint8_t, 64> buf{};
-        std::size_t remaining = length;
-        std::size_t offset = payload_offset;
-        while (remaining > 0) {
-            const std::size_t chunk = remaining < buf.size() ? remaining : buf.size();
-            m_sector.read(offset, { buf.data(), chunk });
-            for (std::size_t i = 0; i < chunk; ++i)
-                crc = _crc8_update(crc, buf[i]);
-            offset += chunk;
-            remaining -= chunk;
-        }
         return crc;
     }
 
@@ -121,11 +106,10 @@ private:
         if (!m_committed)
             return;
 
+        const auto bytes = contents();
         std::size_t cursor = m_geometry.data_offset;
         while (cursor + Geometry::length_header_size <= m_geometry.sector_size) {
-            std::uint8_t header[Geometry::length_header_size]{};
-            m_sector.read(cursor, { header, sizeof(header) });
-            const std::uint16_t length_flags = static_cast<std::uint16_t>(header[0] | (header[1] << 8));
+            const auto length_flags = static_cast<std::uint16_t>(bytes[cursor] | (bytes[cursor + 1] << 8));
             const std::uint16_t length = static_cast<std::uint16_t>(length_flags & Geometry::length_mask);
             if (length_flags == 0xFFFFU) {
                 m_write_offset = cursor;
@@ -146,7 +130,7 @@ private:
             }
 
             const std::uint8_t crc_byte =
-                m_sector.read_byte(cursor + Geometry::length_header_size + length);
+                bytes[cursor + Geometry::length_header_size + length];
             if (crc_byte == 0xFFU) {
                 m_write_offset = cursor;
                 m_sealed = true;
@@ -164,7 +148,7 @@ private:
             }
 
             const std::uint8_t expected_crc =
-                _crc8_compute_flash(length, cursor + Geometry::length_header_size);
+                _crc8_compute(length, std::span(bytes).subspan(cursor + Geometry::length_header_size, length));
             if (stored_crc != expected_crc) {
                 m_write_offset = cursor;
                 m_sealed = true;
@@ -287,6 +271,27 @@ public:
         m_cached_offset = record_offset;
         if (m_write_offset + Geometry::record_overhead > m_geometry.sector_size)
             m_sealed = true;
+    }
+
+    /// The whole sector in one flash read: a read costs the same 40 us or so whether of one byte or of a hundred.
+    std::vector<std::uint8_t> contents() const {
+        std::vector<std::uint8_t> out(m_geometry.sector_size);
+        m_sector.read(0, out);
+        return out;
+    }
+
+    /// The records in `contents`, oldest first.
+    std::vector<std::span<const std::uint8_t>> records(std::span<const std::uint8_t> contents) const {
+        std::vector<std::span<const std::uint8_t>> out;
+        out.reserve(m_size);
+
+        for (std::size_t i = 0, cursor = m_geometry.data_offset; i < m_size; ++i) {
+            const auto raw = static_cast<std::uint16_t>(contents[cursor] | (contents[cursor + 1] << 8));
+            out.push_back(contents.subspan(cursor + Geometry::length_header_size, raw & Geometry::length_mask));
+            cursor += Geometry::record_overhead + out.back().size();
+        }
+
+        return out;
     }
 
     std::size_t read(std::size_t idx, std::span<std::uint8_t> data) const {
