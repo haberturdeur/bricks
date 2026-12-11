@@ -15,9 +15,10 @@ The current tree provides:
   - route invalidation and PERR propagation
   - pending packet queuing while routes are being discovered
 - an ESP-NOW transport adapter
-- a [weighted mixed-link mesh](docs/mixed-link-mesh.md), with scoped
-  delivery, bounded forwarding, stream peer sessions, an ESP-NOW wrapper and Linux
-  sockets; physical USB/Bluetooth drivers are pending
+- a [mixed-link mesh](docs/mixed-link-mesh.md) behind the `Network` concept: hop
+  limits, message kinds and priorities, 1,447-byte payloads on every link, a byte
+  arena sized by frame lengths, stream peer sessions, raw ESP-NOW and Linux sockets;
+  physical USB/Bluetooth drivers are pending
 
 - a dependency-free [browser station client](web/README.md) with Web Serial, WebUSB
   and Web Bluetooth adapters; see [Android constraints](docs/browser-android.md)
@@ -34,8 +35,8 @@ Host-side tests live under `disnet/test` and currently cover:
 - error and duplicate handling
 - reactive and root behavior in `schwi` simulations
 - ESP-NOW and HWMP regression checks
-- weighted mesh topologies, framing, admission, reconnects, congestion limits,
-  shared-radio forwarding and real local socket/TCP sessions
+- mesh topologies by hops, framing, admission, reconnects, priorities and memory
+  limits, shared-radio forwarding and real local socket/TCP sessions
 
 Browser/session tests and C++ interoperability checks run with
 `npm --prefix disnet/web test`; see the [browser client README](web/README.md).

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MeshClient } from '../src/client.js';
-import { encodePacket, encodeHello, encodeRecord, Scope, Role, Kind } from '../src/protocol.js';
+import { encodePacket, encodeHello, encodeRecord, PacketKind, Role, Kind, PAYLOAD_BYTES } from '../src/protocol.js';
 let directory, executable;
 before(() => {
   directory = mkdtempSync(join(tmpdir(), 'disnet-web-'));
@@ -18,8 +18,8 @@ before(() => {
 after(() => { if (directory) rmSync(directory, { recursive: true, force: true }); });
 test('JavaScript wire vectors equal independently encoded C++ packets and records', () => {
   const boot = 0xfedcba9876543210n, station = '020000000002';
-  const packet = encodePacket({ domain: 7, origin: station, target: 'ffffffffffff', boot, sequence: 42,
-    scope: Scope.Neighborhood, costLimit: 1, cost: 0, positive: 0, physical: 0, physicalLimit: 32, payload: Uint8Array.of(0x7d, 0x7e, 0) });
+  const packet = encodePacket({ domain: 7, origin: station, target: 'ffffffffffff', boot: 0x3210, sequence: 42,
+    kind: PacketKind.Root, ttl: 10, physical: 0, priority: 4, payload: Uint8Array.of(0x7d, 0x7e, 0) });
   const hello = encodeHello({ nonce: 0xabcdef0123456789n, station, boot, domain: 7, role: Role.Usb });
   const expected = [packet, hello, encodeRecord(Kind.Hello, hello)].map(x => Buffer.from(x).toString('hex'));
   assert.deepEqual(execFileSync(executable, ['--vectors'], { encoding: 'utf8' }).trim().split('\n'), expected);
@@ -31,7 +31,7 @@ function event(target, type, predicate = () => true) {
     target.addEventListener(type, listener);
   });
 }
-for (const role of [Role.Usb, Role.Ethernet, Role.BluetoothPeer, Role.BluetoothIntermediary]) {
+for (const role of [Role.Usb, Role.Ethernet, Role.Bluetooth]) {
   test(`browser client exchanges maximum payload with C++ StreamLink/Mesh, role ${role}`, async t => {
     const child = spawn(executable, [String(role)], { stdio: ['pipe', 'pipe', 'pipe'] });
     let diagnostics = ''; child.stderr.on('data', x => { diagnostics += x; });
@@ -48,11 +48,10 @@ for (const role of [Role.Usb, Role.Ethernet, Role.BluetoothPeer, Role.BluetoothI
       async close() { child.stdin.end(); },
     });
     await ready; assert.equal(client.peer.boot, 0xfedcba9876543210n);
-    const payload = Uint8Array.from({ length: 184 }, (_, i) => i % 2 ? 0x7d : 0x7e);
-    let evidence = 0; client.addEventListener('neighborhood', () => evidence++);
+    const payload = Uint8Array.from({ length: PAYLOAD_BYTES }, (_, i) => i % 2 ? 0x7d : 0x7e);
     const log = event(client, 'log', x => x.framed);
-    const reply = event(client, 'message'); assert.equal(client.send(payload, { scope: Scope.LocalExchange }), 'Queued');
-    assert.deepEqual((await reply).payload, payload); assert.equal(evidence, role === Role.Ethernet ? 0 : 1);
+    const reply = event(client, 'message'); assert.equal(client.send(payload, { kind: PacketKind.Flood, ttl: 2 }), 'Queued');
+    assert.deepEqual((await reply).payload, payload);
     assert.deepEqual((await log).bytes, new TextEncoder().encode('log\n~'));
     await client.disconnect(); assert.equal(await exit, 0, diagnostics);
   });

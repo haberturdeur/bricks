@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { MeshClient } from '../../web/src/client.js';
-import { Scope, Kind, encodeRecord, nonceBody } from '../../web/src/protocol.js';
+import { PacketKind, Kind, PAYLOAD_BYTES, encodeRecord, nonceBody } from '../../web/src/protocol.js';
 
 const [python, port] = process.argv.slice(2);
 if (!python || !port) throw new Error('Usage: node check.mjs PYTHON_WITH_PYSERIAL BENCHD_CONSOLE_PATH');
@@ -43,14 +43,14 @@ try {
   const boot = client.peer.boot;
   const timings = [];
   for (let i = 0; i < 100; i++) {
-    const payload = Uint8Array.from({ length: 184 }, (_, n) => n === 0 ? i : n % 2 ? 0x7d : 0x7e);
+    const payload = Uint8Array.from({ length: PAYLOAD_BYTES }, (_, n) => n === 0 ? i : n % 2 ? 0x7d : 0x7e);
     const started = performance.now();
     const reply = new Promise((resolve, reject) => {
       const timer = setTimeout(() => { client.removeEventListener('message', handler); reject(new Error('Echo timeout')); }, 2000);
       function handler(event) { clearTimeout(timer); client.removeEventListener('message', handler); resolve(event.detail); }
       client.addEventListener('message', handler);
     });
-    assert.equal(client.send(payload, { scope: Scope.LocalExchange }), 'Queued');
+    assert.equal(client.send(payload, { kind: PacketKind.Flood, ttl: 2 }), 'Queued');
     const received = await reply;
     assert.deepEqual(received.payload, payload); assert.equal(received.cost, 0);
     timings.push(performance.now() - started);
@@ -68,7 +68,7 @@ try {
   await pause(300); assert.deepEqual(errors, []);
   timings.sort((a, b) => a - b);
   console.log(JSON.stringify({ passed: true, peer: client.peer.station, packets: timings.length,
-    payloadBytes: 184, logRecords: framed.length, medianRoundTripMs: timings[50], maxRoundTripMs: timings.at(-1),
+    payloadBytes: PAYLOAD_BYTES, logRecords: framed.length, medianRoundTripMs: timings[50], maxRoundTripMs: timings.at(-1),
     malformedRecovered: true, timeoutReturnedPlain: true, readmittedWithoutReboot: true, states }, null, 2));
 } finally {
   await client.disconnect(); child.stdin.end();

@@ -14,7 +14,7 @@ and Android browsers. A separate [native raw NFC card utility](android-cards.md)
 | --- | --- | --- |
 | Web Serial | Prefer the native API where available. Chrome documents desktop support; The implemented Android USB path uses WebUSB directly, with CDC-ACM or explicit bulk endpoints, only when the device is accessible and not held by a built-in driver. | USB serial: `Usb`, cost 0. A Bluetooth-backed serial port uses its Bluetooth role instead. |
 | WebUSB | Open the selected device, select its configuration and claim the correct interface before endpoint transfers. Device/interface availability must be tested on the actual OS and board. | `Usb`, cost 0. |
-| Web Bluetooth | Browser is a BLE GATT client: characteristic writes and notifications, not a generic Bluetooth Classic serial endpoint. Chrome documents Android support. | `BluetoothPeer`, cost 1, or provisioned `BluetoothIntermediary`, cost 0. |
+| Web Bluetooth | Browser is a BLE GATT client: characteristic writes and notifications, not a generic Bluetooth Classic serial endpoint. Chrome documents Android support. | `Bluetooth`, cost 1. A Bluetooth link that joins parts of one device is provisioned as `Usb`, cost 0. |
 | Native Android, if needed | USB host endpoints or BLE GATT can implement the same protocol; native packaging is a separate choice. | Same roles and costs, without a new mesh protocol. |
 
 Sources: [Chrome Web Serial](https://developer.chrome.com/docs/capabilities/serial),
@@ -38,12 +38,12 @@ network's forwarding path; it is an implementation choice.
 
 [`protocol.js`](../web/src/protocol.js) matches
 [`mesh_protocol.hpp`](../include/bricks/disnet/mesh_protocol.hpp) and
-[`stream_protocol.hpp`](../include/bricks/disnet/stream_protocol.hpp): v2/Profile-1,
-40-byte headers, 184-byte payloads, little-endian fields, escaped stream records and
-CRC32C. Boot/session nonces use `BigInt`, including values above JavaScript's exact
-integer range. The stream decoder bounds decoded records to 256 bytes, retains at most 514 raw
-candidate bytes for console diagnostics, and resynchronizes at a frame delimiter
-after corruption or overflow.
+[`stream_protocol.hpp`](../include/bricks/disnet/stream_protocol.hpp): version 3,
+profile 2, 17-byte headers (23 with a target), 1,447-byte payloads, little-endian
+fields, escaped stream records and CRC32C. Session nonces and the Hello's boot use
+`BigInt`; a packet's boot is the low 16 bits. The stream decoder bounds decoded
+records to 1,536 bytes, retains at most 3,074 raw candidate bytes for console
+diagnostics, and resynchronizes at a frame delimiter after corruption or overflow.
 
 [`Session`](../web/src/session.js) matches the C++
 [`StreamLink`](../include/bricks/disnet/stream_link.hpp) Hello/Confirm admission,
@@ -65,26 +65,21 @@ and then awaits platform cleanup. Late I/O completion from an old attachment can
 change its replacement. Opening device choosers is always the caller's explicit
 user action, never an automatic reconnect.
 
-`send` copies a `Uint8Array` of at most 184 bytes and returns `Queued`, `Busy`,
-`NotReady`, `TooLarge` or `Exhausted`; invalid options throw. `Queued` confirms only
+`send(payload, { kind, ttl, target, priority })` copies a `Uint8Array` of at most
+1,447 bytes and returns `Queued`, `Busy`, `NotReady` or `TooLarge`; invalid options
+throw (a `Root` message needs TTL 2 or more; a `Neighborhood` one always has TTL 1). `Queued` confirms only
 local admission. Four datagrams may wait behind the one active session write, and
 queued work expires after two seconds or is discarded on disconnect. Control traffic
-gets the next free write slot. Sequence numbers are preserved across reconnects;
-32-bit exhaustion fails closed. A new client gets a fresh boot nonce; automatic
-epoch rollover is not implemented. Default scope is `Neighborhood`; `LocalExchange`
-and `Mesh` retain the C++ definitions and cost limits. Self-addressed sends deliver
-locally after admission.
+gets the next free write slot. Sequence numbers are preserved across reconnects and wrap at 32 bits. Default kind
+is `Neighborhood`. Self-addressed sends deliver locally after admission.
 
-Ingress charges the agreed role once: Ethernet 2, USB 0, Bluetooth peer 1,
-Bluetooth intermediary 0. `message` events contain application data;
-`neighborhood` events independently contain evidence from Neighborhood/LocalExchange
-packets with accumulated cost at most 1. Mesh-scope traffic is never neighborhood
-evidence. Ethernet-first then USB delivery can add evidence without executing the
-application data twice. Both event details include origin, boot, sequence, target,
-scope, cost, physical hops, payload and receive time. Domain, scope, physical-hop,
-identity and direct-peer boot checks precede delivery. A 128-entry FIFO cache compares
-exact immutable packet bytes and remembers data/evidence delivery; duplicate
-suppression ends at eviction. The leaf needs no forwarding path-dominance table.
+Ingress charges a hop as the C++ mesh does: every link for `Flood` and `Root`
+messages; for a `Neighborhood` message USB takes none, Bluetooth one, and Ethernet
+refuses it. `message` events carry origin, boot, sequence, target, kind, TTL left,
+physical hops, priority, payload and receive time. Domain, kind, TTL, identity and
+direct-peer boot checks precede delivery. A 128-entry FIFO cache compares exact
+immutable packet bytes; every copy after the first is a duplicate, and suppression
+ends at eviction.
 Its cache survives reconnects. Transit packets are not delivered to the application.
 
 Provision a unique six-byte station ID per participant. `loadStationId` is a
@@ -118,11 +113,11 @@ caller. All adapters carry the same framed byte stream.
   resume at the written offset; stalls and zero progress close the connection.
   CP210x/CH340-specific initialization is not implemented.
 - **Web Bluetooth:** `requestBluetooth` / `openBluetooth` use BLE GATT, not Classic
-  RFCOMM. Default role is `BluetoothPeer`; `BluetoothIntermediary` must also be
-  configured on the device. Writes require response and run sequentially in
+  RFCOMM. Default role is `Bluetooth`; `Usb` may be chosen for a link inside one
+  device and must also be configured on the device. Writes require response and run sequentially in
   conservative 20-byte chunks (`chunkBytes` configurable up to 512 when supported).
   Notifications/indications feed the stream decoder regardless of record boundaries.
-  Up to 4096 notification bytes may wait before the client starts; overflow closes
+  Up to 8,192 notification bytes (more than one escaped largest record) may wait before the client starts; overflow closes
   the connection. Disconnect removes listeners and disconnects GATT.
 
 The default Disnet GATT profile is:
@@ -185,21 +180,21 @@ screen lock/page suspension and station identity persistence. No physical browse
 
 Run `npm --prefix disnet/web test` (Node 22+, POSIX host, C++20 compiler). The
 [tests](../web/test/) exercise CRC/framing at every split, bounded malformed input,
-admission/heartbeat/deadlines, stale nonces, bounded queues, duplicate data versus
-cheaper neighborhood evidence, all four role costs, lifecycle cleanup, late I/O,
+admission/heartbeat/deadlines, stale nonces, bounded queues, duplicates,
+neighbourhood messages over each stream role, lifecycle cleanup, late I/O,
 chooser cancellation, serial locks, CDC setup, partial USB writes, GATT fragmentation,
 notification offsets and setup failures. The
 [C++ peer](../web/test/peer.cpp) independently produces byte-for-byte codec vectors
 and runs real `StreamLink`/`Mesh` sessions over pipes, echoing maximum-size escaped
-payloads with each permanent-link role. Browser API doubles test adapter behavior;
+payloads with each stream role. Browser API doubles test adapter behavior;
 they do not prove browser/OS API availability.
 
 Remaining integration is explicit: firmware binary USB ownership, the BLE GATT
 service, real desktop/Android permission and throughput checks,
 a user-facing connect screen, and optional native Android packaging. The
-library is version 0.2.0; the mesh wire version remains 2/Profile-1.
+library is version 0.3.0; the mesh wire is version 3, profile 2.
 
 The optional [console-sharing extension](console-sharing.md) adds `log` events
 with byte chunks, a `framed` flag and receive time. These diagnostics are separate
-from application data and neighborhood evidence. Firmware routing of ESP logging,
+from application data. Firmware routing of ESP logging,
 stdout/stderr and the existing serial command reader remains pending.

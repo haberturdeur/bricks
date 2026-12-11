@@ -24,6 +24,14 @@ delivered packet only when the packet came straight from its origin, since a rel
 packet's strength says nothing about how far the origin is. Packets a node
 sends leave it empty.
 
+**Raw path.** For the [mesh](mixed-link-mesh.md), `EspNow` also carries raw frames:
+`broadcast_raw` sends a datagram as the whole ESP-NOW payload, up to
+`max_raw_bytes` (1,470), and `register_raw_callback` receives each frame with
+ESP-NOW's source MAC as the last hop and the `rx_ctrl` signal strength, without
+allocating. While a raw callback is registered, framed receive is off; Flood and the
+mesh never share a channel. `test::SchwiRadio` is the same raw radio on Schwi,
+naming the last hop from Schwi's event.
+
 **Payload size.** `EspNow::max_payload_size` is ESP-NOW v2's 1,470-byte frame
 (`ESP_NOW_MAX_DATA_LEN_V2`) less the adapter's 16-byte header; a v1 peer, which
 truncates or drops frames over 250 bytes, cannot take part. The Schwi adapter's

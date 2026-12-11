@@ -1,5 +1,6 @@
 #pragma once
 
+#include "bricks/disnet/mac_address.hpp"
 #include "bricks/disnet/transport.hpp"
 #include "bricks/schwi.hpp"
 
@@ -7,7 +8,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <optional>
+#include <span>
 #include <ostream>
 #include <utility>
 #include <vector>
@@ -95,5 +98,52 @@ class SchwiTransport {
 };
 
 static_assert(Transport<SchwiTransport>);
+
+/**
+ * @brief A raw radio on Schwi, as `esp_now::EspNow`'s raw path: each frame is the whole broadcast, and the receiver
+ * learns the last hop from Schwi's event, as ESP-NOW gives its source MAC.
+ */
+class SchwiRadio {
+  public:
+    using Address = MacAddress;
+    using RawCallback =
+        std::function<void(Address source, std::span<const std::uint8_t> frame, std::optional<std::int8_t> rssi)>;
+    static constexpr std::size_t max_raw_bytes = 1470;
+
+    explicit SchwiRadio(Address self) : m_self(self) {}
+
+    Address my_address() const {
+        return m_self;
+    }
+
+    void bind(bricks::schwi::Context& ctx) {
+        m_ctx.emplace(ctx);
+    }
+
+    bool broadcast_raw(std::span<const std::uint8_t> frame) {
+        assert(m_ctx.has_value());
+
+        std::vector<std::byte> payload(frame.size());
+        std::memcpy(payload.data(), frame.data(), frame.size());
+        m_ctx->broadcast(std::move(payload));
+        return true;
+    }
+
+    void register_raw_callback(RawCallback callback) {
+        m_callback = std::move(callback);
+    }
+
+    /// A frame Schwi delivered from the device of MAC `source`, with its signal strength if the test passes it on.
+    void handle_radio_receive(Address source, const std::vector<std::byte>& payload,
+                              std::optional<std::int8_t> rssi = std::nullopt) const {
+        if (m_callback)
+            m_callback(source, {reinterpret_cast<const std::uint8_t*>(payload.data()), payload.size()}, rssi);
+    }
+
+  private:
+    Address m_self{};
+    std::optional<bricks::schwi::Context> m_ctx;
+    RawCallback m_callback;
+};
 
 } // namespace bricks::disnet::test

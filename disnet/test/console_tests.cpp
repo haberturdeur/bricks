@@ -109,7 +109,7 @@ int main() {
     require(device.output == std::vector<std::uint8_t>(log.begin(), log.end()), "plain logging resumes after expiry");
     std::array<std::uint8_t, 4096> flood{};
     const auto accepted = writer.write(flood, 18000);
-    require(accepted == 8 * datagram_bytes, "bounded task-to-owner log queue");
+    require(accepted == 8 * stream::log_bytes, "bounded task-to-owner log queue");
     require(writer.stats().dropped_bytes == flood.size() - accepted, "log flood drops are counted");
     writer.poll(console, 20000);
     require(writer.stats().expired_bytes == accepted, "old diagnostics expire");

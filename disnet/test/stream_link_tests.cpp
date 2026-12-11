@@ -96,7 +96,7 @@ void framing() {
     corrupt[3] ^= 1;
     parser.feed(std::span(corrupt).first(*size), handler);
     require(delivered == 0 && parser.rejected == 1, "corrupt record rejected");
-    std::vector<std::uint8_t> overflow(600, 1);
+    std::vector<std::uint8_t> overflow(stream::record_bytes + 100, 1);
     overflow.front() = 0x7e;
     overflow.back() = 0x7e;
     parser.feed(overflow, handler);
@@ -126,12 +126,12 @@ struct Pair {
     }
 };
 
+const std::array<std::uint8_t, 2> escaped{0x7d, 0x7e};
+
 Packet packet() {
     Packet p;
     p.id = {id(1), 101, 1};
-    p.size = 2;
-    p.data[0] = 0x7d;
-    p.data[1] = 0x7e;
+    p.payload = escaped;
     return p;
 }
 
@@ -147,7 +147,7 @@ void sessions() {
     pair.poll(500, 1000);
     const auto received = pair.right.receive();
     require(received && received->previous_hop == id(1) &&
-                decode(std::span(received->data).first(received->size))->data[1] == 0x7e,
+                decode(received->data)->payload[1] == 0x7e,
             "session supplies bound last-hop identity");
     const auto generation = pair.right.state().generation;
     pair.a.close();
@@ -175,11 +175,11 @@ void sessions() {
     pair.poll(8000, 16000);
     require(!pair.left.state().up && !pair.right.state().up, "stalled streams fail boundedly");
 
-    Pair mismatch(Role::Usb, Role::BluetoothIntermediary);
+    Pair mismatch(Role::Usb, Role::Bluetooth);
     mismatch.poll(0, 500);
     require(!mismatch.left.state().up && !mismatch.right.state().up &&
                 mismatch.left.stats().incompatible + mismatch.right.stats().incompatible > 0,
-            "same cost but wrong role rejected");
+            "wrong role rejected");
 }
 
 void busy_stream_heartbeats() {
@@ -207,34 +207,32 @@ void stream_mesh() {
     pair.b.chunk = 1024;
     std::array<Link*, 1> a{&pair.left}, b{&pair.right};
     Mesh left({.self = id(1), .boot = 101}, a), right({.self = id(2), .boot = 102}, b);
-    unsigned data = 0, evidence = 0;
+    unsigned data = 0;
+    std::size_t largest = 0;
     const auto receive = [&](const Received& r) {
-        if (r.kind == ReceiveKind::Data)
-            ++data;
-        else
-            ++evidence;
+        ++data;
+        largest = std::max<std::size_t>(largest, r.payload.size());
     };
     for (unsigned t = 0; t < 10; ++t) {
         left.poll(t, {});
         right.poll(t, receive);
     }
 
-    const std::array<std::uint8_t, 1> payload{9};
-    require(left.send({.scope = Scope::LocalExchange}, payload) == SendResult::Queued,
-            "mesh accepts Ethernet exchange");
+    const std::vector<std::uint8_t> payload(payload_bytes, 0x7e);
+    require(left.send({.kind = Kind::Flood, .ttl = 2}, payload) == SendResult::Queued, "mesh accepts a largest message over Ethernet");
     for (unsigned t = 10; t < 20; ++t) {
         left.poll(t, {});
         right.poll(t, receive);
     }
 
-    require(data == 1 && evidence == 0, "real stream session carries exchange without neighborhood evidence");
-    left.send({.scope = Scope::Neighborhood}, payload);
+    require(data == 1 && largest == payload_bytes, "a stream carries the largest payload, escaped, in one record");
+    left.send({.kind = Kind::Neighborhood}, payload);
     for (unsigned t = 20; t < 30; ++t) {
         left.poll(t, {});
         right.poll(t, receive);
     }
 
-    require(data == 1 && evidence == 0, "Ethernet cannot carry neighborhood scope");
+    require(data == 1, "Ethernet carries no message with a hop limit of 1");
 }
 
 int main() {

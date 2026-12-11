@@ -28,7 +28,6 @@ class ByteStream {
 /// Platform-independent peer session over a bounded framed stream. The owner reconnects ByteStream.
 class StreamLink final : public Link {
   public:
-    static constexpr std::size_t receive_capacity = 4;
     struct Config {
         StationId self{};
         std::uint64_t boot = 0;
@@ -36,14 +35,16 @@ class StreamLink final : public Link {
         Role role = Role::Usb;
         /// Wait for a compatible Hello; serialize plain console output until admission.
         bool console = false;
+        /// Datagrams received and not yet read by the mesh.
+        PacketQueue::Config queue{.bytes = 4096, .packets = 8};
     };
     struct Stats {
         std::uint64_t incompatible = 0, stale = 0, unknown = 0, overflow = 0, timeout = 0;
     };
 
     StreamLink(ByteStream& io, Config config, std::function<std::uint64_t()> nonce)
-        : m_io(io), m_config(config), m_nonce_source(std::move(nonce)) {
-        if (!station_id(config.self) || config.role == Role::Radio || !link_cost(config.role) || !m_nonce_source)
+        : m_io(io), m_config(config), m_nonce_source(std::move(nonce)), m_received(config.queue) {
+        if (!station_id(config.self) || config.role == Role::Radio || !known(config.role) || !m_nonce_source)
             throw std::invalid_argument("invalid stream link configuration");
     }
 
@@ -63,13 +64,7 @@ class StreamLink final : public Link {
     }
 
     std::optional<LinkPacket> receive() override {
-        if (!m_count)
-            return std::nullopt;
-
-        auto packet = m_received[m_head];
-        m_head = (m_head + 1) % receive_capacity;
-        --m_count;
-        return packet;
+        return m_received.pop();
     }
 
     TransmitResult transmit(std::span<const std::uint8_t> bytes, std::uint64_t now) override {
@@ -80,10 +75,9 @@ class StreamLink final : public Link {
         if (m_tx_size || m_confirm_pending || m_pong || now - m_last_probe >= 2000 || bytes.size() > datagram_bytes)
             return TransmitResult::Busy;
 
-        std::array<std::uint8_t, 16 + datagram_bytes> body{};
-        nonces(body);
-        std::copy(bytes.begin(), bytes.end(), body.begin() + 16);
-        stage(stream::Kind::Mesh, std::span(body).first(16 + bytes.size()), now);
+        nonces(m_body);
+        std::copy(bytes.begin(), bytes.end(), m_body.begin() + 16);
+        stage(stream::Kind::Mesh, std::span(m_body).first(16 + bytes.size()), now);
         return TransmitResult::Accepted;
     }
 
@@ -93,14 +87,13 @@ class StreamLink final : public Link {
         if (!m_config.console || !m_active || m_io.state() != m_connection)
             return TransmitResult::Down;
 
-        if (bytes.empty() || bytes.size() > datagram_bytes || m_tx_size || control_due(now))
+        if (bytes.empty() || bytes.size() > stream::log_bytes || m_tx_size || control_due(now))
             return TransmitResult::Busy;
 
         if (ready()) {
-            std::array<std::uint8_t, 16 + datagram_bytes> body{};
-            nonces(body);
-            std::copy(bytes.begin(), bytes.end(), body.begin() + 16);
-            stage(stream::Kind::Log, std::span(body).first(16 + bytes.size()), now);
+            nonces(m_body);
+            std::copy(bytes.begin(), bytes.end(), m_body.begin() + 16);
+            stage(stream::Kind::Log, std::span(m_body).first(16 + bytes.size()), now);
         } else {
             std::copy(bytes.begin(), bytes.end(), m_tx.begin());
             m_tx_size = bytes.size();
@@ -132,7 +125,7 @@ class StreamLink final : public Link {
         if (!m_active)
             return;
 
-        std::array<std::uint8_t, 1024> input{};
+        auto& input = m_input;
         const auto count = m_io.read(input);
         if (count < 0 || static_cast<std::size_t>(count) > input.size()) {
             fail();
@@ -160,8 +153,7 @@ class StreamLink final : public Link {
                                           .station = m_config.self,
                                           .boot = m_config.boot,
                                           .domain = m_config.domain,
-                                          .role = m_config.role,
-                                          .cost = *link_cost(m_config.role)};
+                                          .role = m_config.role};
                 stage(stream::Kind::Hello, stream::encode_hello(hello), now);
                 m_last_hello = now;
             } else if (m_have_peer &&
@@ -218,8 +210,9 @@ class StreamLink final : public Link {
     std::array<std::uint8_t, stream::encoded_bytes> m_tx{};
     std::size_t m_tx_size = 0, m_tx_cursor = 0;
     stream::Kind m_tx_kind = stream::Kind::Hello;
-    std::array<LinkPacket, receive_capacity> m_received{};
-    std::size_t m_head = 0, m_count = 0;
+    PacketQueue m_received;
+    std::array<std::uint8_t, 16 + datagram_bytes> m_body{};
+    std::array<std::uint8_t, 1024> m_input{};
     std::uint64_t m_now = 0, m_generation = 0, m_nonce = 0, m_started = 0, m_last_rx = 0, m_last_probe = 0;
     std::uint64_t m_last_hello = 0, m_last_confirm = 0, m_tx_born = 0;
     std::uint32_t m_probe = 0;
@@ -236,7 +229,8 @@ class StreamLink final : public Link {
         ++m_generation;
         m_active = m_have_peer = m_hello_sent = m_confirm_sent = m_got_confirm = m_confirm_pending = false;
         m_peer = {};
-        m_head = m_count = m_tx_size = m_tx_cursor = 0;
+        m_tx_size = m_tx_cursor = 0;
+        m_received.clear();
         m_pong.reset();
         m_decoder.reset();
     }
@@ -282,7 +276,7 @@ class StreamLink final : public Link {
             const auto h = stream::decode_hello(body);
             if (!h || !station_id(h->station) || h->station == m_config.self || h->domain != m_config.domain ||
                 h->version != protocol_version || h->application_profile != profile || h->role != m_config.role ||
-                h->cost != *link_cost(m_config.role) || h->limit < datagram_bytes ||
+                h->reserved != 0 || h->limit < datagram_bytes ||
                 (m_have_peer && (h->station != m_peer.station || h->boot != m_peer.boot || h->nonce != m_peer.nonce))) {
                 ++m_stats.incompatible;
                 fail();
@@ -351,18 +345,9 @@ class StreamLink final : public Link {
         }
 
         m_last_rx = m_now;
-        if (m_count == receive_capacity) {
+        const LinkPacket meta{.previous_hop = m_peer.station, .generation = m_generation, .received_at_ms = m_now};
+        if (!m_received.push(body.subspan(16), meta))
             ++m_stats.overflow;
-            return;
-        }
-
-        auto& packet = m_received[(m_head + m_count) % receive_capacity];
-        packet.size = static_cast<std::uint16_t>(body.size() - 16);
-        std::copy(body.begin() + 16, body.end(), packet.data.begin());
-        packet.previous_hop = m_peer.station;
-        packet.generation = m_generation;
-        packet.received_at_ms = m_now;
-        ++m_count;
     }
 };
 

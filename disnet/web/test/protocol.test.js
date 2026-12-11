@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import * as p from '../src/protocol.js';
 import { Session } from '../src/session.js';
 export const packet = (overrides = {}) => ({ domain: 7, origin: '020000000001', target: p.BROADCAST,
-  boot: 0xfedcba9876543210n, sequence: 42, scope: p.Scope.Neighborhood, costLimit: 1,
-  cost: 0, positive: 0, physical: 0, physicalLimit: 32, payload: Uint8Array.of(0x7d, 0x7e, 0), ...overrides });
+  boot: 0xfedc, sequence: 42, kind: p.PacketKind.Neighborhood, ttl: 1, physical: 0, priority: 3,
+  payload: Uint8Array.of(0x7d, 0x7e, 0), ...overrides });
 const config = (n, role = p.Role.Usb) => ({ self: `02000000000${n}`, boot: BigInt(n), domain: 7, role, nonce: BigInt(n + 10) });
 export function exchange(a, b, now = 0) {
   for (let i = 0; i < 10; i++) {
@@ -17,20 +17,29 @@ export function exchange(a, b, now = 0) {
   }
   throw new Error('Unbounded handshake');
 }
-test('codec preserves 64-bit identity, rejects truncations and invalid paths', () => {
+test('codec matches the C++ golden bytes, rejects truncated headers and charges hops', () => {
   const original = packet(), wire = p.encodePacket(original);
   assert.deepEqual(p.decodePacket(wire), original);
-  for (let i = 0; i < wire.length; i++) assert.equal(p.decodePacket(wire.slice(0, i)), null);
-  assert.equal(p.decodePacket(new Uint8Array([...wire, 0])), null);
+  assert.equal(wire.length, p.HEADER_BYTES + 3);
+  for (let i = 0; i < p.HEADER_BYTES; i++) assert.equal(p.decodePacket(wire.slice(0, i)), null);
+  const golden = Uint8Array.of(0x13, 7, 1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6, 1 | 3 << 2, 1, 5, 7, 8, 9, 10, 11, 12, 0xaa, 0xbb);
+  assert.deepEqual(p.encodePacket({ domain: 7, origin: '010203040506', target: '0708090a0b0c', boot: 0x0201,
+    sequence: 0x06050403, kind: p.PacketKind.Flood, ttl: 3, physical: 1, priority: 5, payload: Uint8Array.of(0xaa, 0xbb) }), golden);
   assert.equal(p.traverse(original, p.Role.Ethernet), null);
-  assert.equal(p.traverse(original, p.Role.Usb).cost, 0);
-  assert.equal(p.traverse(original, p.Role.BluetoothPeer).cost, 1);
-  assert.equal(p.traverse(packet({ physical: 32 }), p.Role.Usb), null);
-  assert.equal(p.traverse(packet({ scope: p.Scope.LocalExchange, costLimit: 2 }), p.Role.Ethernet).cost, 2);
+  assert.equal(p.traverse(original, p.Role.Usb).ttl, 1);
+  assert.equal(p.traverse(original, p.Role.Bluetooth).ttl, 0);
+  assert.equal(p.traverse(packet({ ttl: 0 }), p.Role.Radio), null);
+  assert.equal(p.traverse(packet({ physical: p.MAX_PHYSICAL }), p.Role.Usb), null);
+  const flood = packet({ kind: p.PacketKind.Flood, ttl: 2 });
+  assert.equal(p.traverse(flood, p.Role.Usb).ttl, 1);
+  assert.equal(p.traverse(flood, p.Role.Ethernet).ttl, 1);
+  assert.equal(p.decodePacket(p.encodePacket(packet({ payload: new Uint8Array(p.PAYLOAD_BYTES), target: '020000000009' }))).payload.length,
+    p.PAYLOAD_BYTES);
+  assert.throws(() => p.encodePacket(packet({ payload: new Uint8Array(p.PAYLOAD_BYTES + 1) })));
 });
 test('CRC known vector, fragmented framing and bounded corruption recovery', () => {
   assert.equal(p.crc32c(new TextEncoder().encode('123456789')), 0xe3069283);
-  const body = Uint8Array.from({ length: 249 }, (_, i) => i % 2 ? 0x7e : 0x7d);
+  const body = Uint8Array.from({ length: p.BODY_BYTES }, (_, i) => i % 2 ? 0x7e : 0x7d);
   const wire = p.encodeRecord(p.Kind.Mesh, body);
   for (let split = 0; split <= wire.length; split++) {
     const decoder = new p.RecordDecoder(), records = [];
@@ -47,7 +56,7 @@ test('session admits both confirmations, carries full datagram, services heartbe
   const a = new Session(config(1)), b = new Session(config(2));
   assert.equal(a.send(p.encodePacket(packet()), 0), false);
   exchange(a, b); assert.ok(a.ready && b.ready);
-  const data = p.encodePacket(packet({ payload: new Uint8Array(184) }));
+  const data = p.encodePacket(packet({ payload: new Uint8Array(p.PAYLOAD_BYTES) }));
   assert.ok(a.send(data, 10)); exchange(a, b, 10);
   assert.deepEqual(b.receive().bytes, data);
   for (const now of [2000, 4000, 6000, 8000]) exchange(a, b, now);

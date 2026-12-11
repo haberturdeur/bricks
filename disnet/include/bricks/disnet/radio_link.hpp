@@ -1,58 +1,64 @@
 #pragma once
 
 #include "bricks/disnet/link.hpp"
-#include "bricks/disnet/transport.hpp"
 
+#include <concepts>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
-#include <type_traits>
 
 namespace bricks::disnet::mesh {
 
-/// Shared-medium adapter for the existing ESP-NOW Transport shape. Owns its callback slot.
-/// Initialize the radio first. The transport must outlive this adapter.
-template <Transport TransportT> class RadioLink final : public Link {
-  public:
-    static_assert(std::is_same_v<typename TransportT::Address, StationId>);
-    static_assert(TransportT::max_payload_size >= datagram_bytes);
-    static constexpr std::size_t receive_capacity = 4;
+/**
+ * @brief A broadcast radio that carries raw frames: each datagram is the whole frame, and the radio names the last hop
+ * and, if it can, the signal strength.
+ */
+template <typename T>
+concept Radio = requires(T radio, std::span<const std::uint8_t> frame, typename T::RawCallback callback) {
+    { radio.my_address() } -> std::same_as<StationId>;
+    { radio.broadcast_raw(frame) } -> std::same_as<bool>;
+    { radio.register_raw_callback(std::move(callback)) };
+    requires T::max_raw_bytes >= datagram_bytes;
+};
 
-    RadioLink(TransportT& transport, std::function<std::uint64_t()> clock)
-        : m_transport(transport), m_queue(std::make_shared<Queue>()) {
+/// Shared-medium adapter over a raw radio. Owns its callback slot.
+/// Initialize the radio first. The radio must outlive this adapter.
+template <Radio RadioT> class RadioLink final : public Link {
+  public:
+    struct Config {
+        /// Frames held between the radio's callback and the mesh's poll: enough for the longest main-loop pass.
+        PacketQueue::Config queue{.bytes = 4096, .packets = 32};
+    };
+
+    RadioLink(RadioT& radio, std::function<std::uint64_t()> clock, Config config = {})
+        : m_radio(radio), m_queue(std::make_shared<Queue>(config.queue)) {
         if (!clock)
             throw std::invalid_argument("radio link needs reception clock");
 
         // A callback already copied by the driver may finish after destruction. It owns only the queue.
-        transport.register_callback([queue = m_queue, clock = std::move(clock)](TransportPacket<StationId> packet) {
+        radio.register_raw_callback([queue = m_queue, clock = std::move(clock)](
+                                        StationId source, std::span<const std::uint8_t> frame,
+                                        std::optional<std::int8_t> rssi) {
             const auto now = clock();
             std::lock_guard lock(queue->mutex);
             if (!queue->up)
                 return;
 
-            if (packet.payload.size() > datagram_bytes || !station_id(packet.source)) {
+            if (frame.size() > datagram_bytes || !station_id(source)) {
                 ++queue->malformed;
                 return;
             }
 
-            if (queue->count == receive_capacity) {
+            const LinkPacket meta{
+                .previous_hop = source, .generation = queue->generation, .received_at_ms = now, .rssi = rssi};
+            if (!queue->packets.push(frame, meta))
                 ++queue->overflow;
-                return;
-            }
-
-            auto& received = queue->packets[(queue->head + queue->count) % receive_capacity];
-            received.size = static_cast<std::uint16_t>(packet.payload.size());
-            std::copy(packet.payload.begin(), packet.payload.end(), received.data.begin());
-            received.previous_hop = packet.source;
-            received.generation = queue->generation;
-            received.received_at_ms = now;
-            ++queue->count;
         });
     }
 
     ~RadioLink() override {
-        m_transport.register_callback({});
+        m_radio.register_raw_callback({});
     }
 
     RadioLink(const RadioLink&) = delete;
@@ -68,19 +74,13 @@ template <Transport TransportT> class RadioLink final : public Link {
         if (up != m_queue->up) {
             m_queue->up = up;
             ++m_queue->generation;
-            m_queue->head = m_queue->count = 0;
+            m_queue->packets.clear();
         }
     }
 
     std::optional<LinkPacket> receive() override {
         std::lock_guard lock(m_queue->mutex);
-        if (!m_queue->count)
-            return std::nullopt;
-
-        const auto packet = m_queue->packets[m_queue->head];
-        m_queue->head = (m_queue->head + 1) % receive_capacity;
-        --m_queue->count;
-        return packet;
+        return m_queue->packets.pop();
     }
 
     TransmitResult transmit(std::span<const std::uint8_t> bytes, std::uint64_t) override {
@@ -91,11 +91,7 @@ template <Transport TransportT> class RadioLink final : public Link {
             return TransmitResult::Busy;
 
         // The inner target remains a final mesh destination; the radio always broadcasts.
-        m_transport.send({.source = m_transport.my_address(),
-                          .target = TransportT::broadcast_address(),
-                          .source_seq = m_sequence++,
-                          .payload = {bytes.begin(), bytes.end()}});
-        return TransmitResult::Accepted;
+        return m_radio.broadcast_raw(bytes) ? TransmitResult::Accepted : TransmitResult::Busy;
     }
 
     std::uint64_t overflow() const {
@@ -110,15 +106,16 @@ template <Transport TransportT> class RadioLink final : public Link {
 
   private:
     struct Queue {
+        explicit Queue(PacketQueue::Config config) : packets(config) {}
+
         std::mutex mutex;
-        std::array<LinkPacket, receive_capacity> packets{};
-        std::size_t head = 0, count = 0;
+        PacketQueue packets;
         std::uint64_t generation = 1, overflow = 0, malformed = 0;
         bool up = true;
     };
-    TransportT& m_transport;
+
+    RadioT& m_radio;
     std::shared_ptr<Queue> m_queue;
-    std::uint32_t m_sequence = 0;
 };
 
 } // namespace bricks::disnet::mesh

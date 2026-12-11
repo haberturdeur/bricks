@@ -1,4 +1,4 @@
-import { Role, roleCost, bytes, integer } from "./protocol.js";
+import { Role, roleCost, bytes, integer, ENCODED_BYTES } from "./protocol.js";
 
 // Application-specific service. Firmware must implement this profile; it is not a generic UART service.
 export const BLE_PROFILE = Object.freeze({
@@ -31,12 +31,12 @@ class Transport {
     bytes(data, 65536);
     if (this.#started) this.#receive(data.slice());
     else {
-      if (this.#earlyBytes + data.length > 4096) { void this.close(new Error("Notification queue overflow")).catch(() => {}); return; }
+      if (this.#earlyBytes + data.length > 8192) { void this.close(new Error("Notification queue overflow")).catch(() => {}); return; }
       this.#early.push(data.slice()); this.#earlyBytes += data.length;
     }
   }
   async write(data) {
-    bytes(data, 514);
+    bytes(data, ENCODED_BYTES);
     if (!this.open || this.#busy) throw new Error("Transport is closed or a write is already pending");
     this.#busy = true;
     try { await this.writeBytes(data.slice()); }
@@ -89,7 +89,7 @@ export async function openSerial(port, options = {}, serial = globalThis.navigat
   secure();
   const info = port.getInfo?.() ?? {};
   const role = options.role ?? Role.Usb;
-  if (![Role.Usb, Role.BluetoothPeer, Role.BluetoothIntermediary].includes(role)) throw new RangeError("Invalid serial role");
+  if (![Role.Usb, Role.Bluetooth].includes(role)) throw new RangeError("Invalid serial role");
   if (info.bluetoothServiceClassId && role === Role.Usb) throw new Error("Select a Bluetooth role for a Bluetooth serial port");
   if (info.usbVendorId !== undefined && role !== Role.Usb) throw new Error("A USB serial port must use the USB role");
   await port.open({ baudRate: integer(options.baudRate ?? 115200, 1, 0xffffffff, "baud rate"), bufferSize: 4096 });
@@ -235,8 +235,8 @@ class BluetoothTransport extends Transport {
 }
 export async function openBluetooth(device, options = {}) {
   secure();
-  const role = options.role ?? Role.BluetoothPeer;
-  if (![Role.BluetoothPeer, Role.BluetoothIntermediary].includes(role)) throw new RangeError("Invalid Bluetooth role");
+  const role = options.role ?? Role.Bluetooth;
+  if (![Role.Bluetooth, Role.Usb].includes(role)) throw new RangeError("Invalid Bluetooth role");
   const chunkBytes = integer(options.chunkBytes ?? 20, 1, 512, "GATT write chunk size");
   const profile = options.profile ?? BLE_PROFILE;
   if (!device.gatt || device.gatt.connected) throw new Error("Bluetooth device is unavailable or already connected");

@@ -8,7 +8,7 @@ No install or bundler is required. Serve this directory over HTTPS (or localhost
 ```js
 import {
   MeshClient, loadStationId, requestSerial, requestUsb, requestBluetooth,
-  bindPageLifecycle, Scope, Role,
+  bindPageLifecycle, PacketKind, Role,
 } from './src/index.js';
 
 // A production deployment provisions a unique ID per station. This helper is for
@@ -17,7 +17,6 @@ const mesh = new MeshClient({ self: loadStationId(), domain: 7 });
 bindPageLifecycle(mesh);
 mesh.addEventListener('state', ({ detail }) => console.log(detail));
 mesh.addEventListener('message', ({ detail }) => console.log('data', detail));
-mesh.addEventListener('neighborhood', ({ detail }) => console.log('nearby', detail.origin));
 mesh.addEventListener('error', ({ detail }) => console.error(detail));
 const framedLogs = new TextDecoder(), rawLogs = new TextDecoder();
 mesh.addEventListener('log', ({ detail }) => {
@@ -36,13 +35,13 @@ usbButton.onclick = async () => {
   try { mesh.connect(await requestUsb()); } catch (error) { console.error(error); }
 };
 bluetoothButton.onclick = async () => {
-  try { mesh.connect(await requestBluetooth({ role: Role.BluetoothPeer })); }
+  try { mesh.connect(await requestBluetooth({ role: Role.Bluetooth })); }
   catch (error) { console.error(error); }
 };
 
 // Enable send only after state === 'ready'; Queued means local admission, not delivery.
 sendButton.onclick = () => console.log(mesh.send(new TextEncoder().encode('hello'), {
-  scope: Scope.LocalExchange,
+  kind: PacketKind.Flood, ttl: 3,
 }));
 disconnectButton.onclick = () => mesh.disconnect();
 ```

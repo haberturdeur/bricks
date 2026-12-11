@@ -22,68 +22,92 @@ StationId id(unsigned n) {
     return {{2, 0, 0, 0, 0, static_cast<std::uint8_t>(n)}};
 }
 
+struct Sent {
+    MessageId id;
+    std::uint8_t ttl, physical, priority;
+    std::size_t size;
+};
+
 struct FakeLink : Link {
+    struct Input {
+        std::vector<std::uint8_t> bytes;
+        LinkPacket meta;
+    };
+
     LinkState current{.up = true, .role = Role::Usb, .generation = 1};
-    std::deque<LinkPacket> incoming;
-    std::vector<Packet> sent;
+    std::deque<Input> incoming;
+    std::optional<Input> held;
+    std::vector<Sent> sent;
     std::function<void(std::span<const std::uint8_t>, std::uint64_t)> output;
     TransmitResult result = TransmitResult::Accepted;
+
     LinkState state() const override {
         return current;
     }
 
     std::optional<LinkPacket> receive() override {
+        held.reset();
         if (incoming.empty())
             return std::nullopt;
 
-        auto p = incoming.front();
+        held = std::move(incoming.front());
         incoming.pop_front();
-        return p;
+        auto meta = held->meta;
+        meta.data = held->bytes;
+        return meta;
     }
 
     TransmitResult transmit(std::span<const std::uint8_t> bytes, std::uint64_t now) override {
         if (result != TransmitResult::Accepted)
             return result;
 
-        sent.push_back(*decode(bytes));
+        const auto p = *decode(bytes);
+        sent.push_back({p.id, p.ttl, p.physical, p.priority, bytes.size()});
         if (output)
             output(bytes, now);
 
         return result;
     }
 
-    void inject(const Packet& p, StationId previous, std::uint64_t at = 0, std::uint64_t generation = 1) {
-        LinkPacket input;
-        input.size = static_cast<std::uint16_t>(*encode(p, input.data));
-        input.previous_hop = previous;
-        input.generation = generation;
-        input.received_at_ms = at;
-        incoming.push_back(input);
+    void inject_bytes(std::span<const std::uint8_t> bytes, StationId previous, std::uint64_t at = 0,
+                      std::uint64_t generation = 1, std::optional<std::int8_t> rssi = std::nullopt) {
+        incoming.push_back({{bytes.begin(), bytes.end()},
+                            {.previous_hop = previous, .generation = generation, .received_at_ms = at, .rssi = rssi}});
+    }
+
+    void inject(const Packet& p, StationId previous, std::uint64_t at = 0, std::uint64_t generation = 1,
+                std::optional<std::int8_t> rssi = std::nullopt) {
+        std::array<std::uint8_t, datagram_bytes> bytes{};
+        const auto size = *encode(p, bytes);
+        inject_bytes(std::span(bytes).first(size), previous, at, generation, rssi);
     }
 };
+
 struct Event {
-    ReceiveKind kind;
     unsigned origin;
-    unsigned cost;
+    unsigned hops;
     unsigned payload;
+    std::optional<std::int8_t> rssi;
 };
-std::function<void(const Received&)> collect(std::vector<Event>& events) {
+
+ReceiveHandler collect(std::vector<Event>& events) {
     return [&](const Received& r) {
-        events.push_back({r.kind, r.id.origin.data()[5], r.path_cost, r.payload.empty() ? 0u : r.payload[0]});
+        events.push_back({r.id.origin.data()[5], r.hops, r.payload.empty() ? 0u : r.payload[0], r.rssi});
     };
 }
 
-Packet packet(unsigned origin = 1, Scope scope = Scope::LocalExchange) {
+const std::array<std::uint8_t, 1> forty_two{42};
+
+Packet packet(unsigned origin = 1, std::uint8_t ttl = 3) {
     Packet p;
-    p.id = {id(origin), 100 + origin, 0};
-    p.scope = scope;
-    p.cost_limit = scope == Scope::Neighborhood ? 1 : scope == Scope::LocalExchange ? 2 : 17;
-    p.size = 1;
-    p.data[0] = 42;
+    p.id = {id(origin), static_cast<std::uint16_t>(100 + origin), 0};
+    p.ttl = ttl;
+    p.kind = ttl == 1 ? Kind::Neighborhood : Kind::Flood;
+    p.payload = forty_two;
     return p;
 }
 
-void delivery_and_evidence() {
+void delivery() {
     FakeLink ethernet, radio;
     ethernet.current.role = Role::Ethernet;
     ethernet.current.peer = id(1);
@@ -92,37 +116,50 @@ void delivery_and_evidence() {
     std::array<Link*, 2> links{&ethernet, &radio};
     Mesh mesh({.self = id(2), .boot = 102}, links);
     std::vector<Event> events;
+
     auto p = packet();
     ethernet.inject(p, id(1));
     mesh.poll(0, collect(events));
-    require(events.size() == 1 && events[0].kind == ReceiveKind::Data && events[0].cost == 2,
-            "Ethernet gives data only");
-    radio.inject(p, id(1), 10);
+    require(events.size() == 1 && events[0].hops == 1 && !events[0].rssi, "delivered once, no signal over Ethernet");
+
+    radio.inject(p, id(1), 10, 1, -40);
     mesh.poll(10, collect(events));
-    require(events.size() == 2 && events[1].kind == ReceiveKind::NeighborhoodEvidence && events[1].cost == 1,
-            "cheaper duplicate gives evidence without second data delivery");
-    radio.inject(p, id(1), 20);
-    mesh.poll(20, collect(events));
-    require(events.size() == 2, "duplicate does not refresh evidence");
-    p.data[0] = 43;
+    require(events.size() == 1 && mesh.stats().duplicates == 1, "a copy with no more hops left is a duplicate");
+
+    const std::array<std::uint8_t, 1> other{43};
+    p.payload = other;
+    p.ttl = 5;
     radio.inject(p, id(1), 30);
     mesh.poll(30, collect(events));
-    require(mesh.stats().conflicts == 1 && events.size() == 2, "same ID different bytes rejected");
+    require(mesh.stats().conflicts == 1 && events.size() == 1, "same ID different bytes rejected");
+
+    p.payload = forty_two;
+    p.ttl = 3;
     ++p.id.sequence;
-    radio.inject(p, id(1), 40);
+    radio.inject(p, id(1), 40, 1, -40);
     mesh.poll(40, collect(events));
-    require(events.size() == 4, "new announcement renews evidence");
+    require(events.size() == 2 && events[1].rssi == -40, "signal strength of a message heard from its origin");
+
+    ++p.id.sequence;
+    p.physical = 1;
+    radio.inject(p, id(3), 45, 1, -50);
+    mesh.poll(45, collect(events));
+    require(events.size() == 3 && !events[2].rssi && events[2].hops == 2, "no signal strength through a relay");
+
+    p.physical = 0;
     ++p.id.sequence;
     p.target = id(9);
     radio.inject(p, id(1), 50);
     mesh.poll(50, collect(events));
-    require(events.size() == 4, "unicast relays do not deliver data or evidence");
+    require(events.size() == 3, "unicast relays do not deliver");
+
     ++p.id.sequence;
     p.target = id(2);
     radio.inject(p, id(1), 60);
     const auto before = mesh.stats().sent;
     mesh.poll(60, collect(events));
-    require(events.size() == 6 && mesh.stats().sent == before, "unicast destination does not forward");
+    require(events.size() == 4 && mesh.stats().sent == before, "unicast destination does not forward");
+
     ++p.id.sequence;
     radio.inject(p, id(1), 71);
     unsigned delivered = 0;
@@ -130,68 +167,122 @@ void delivery_and_evidence() {
         require(received.received_at_ms == 70, "callbacks after clock sampling do not expose future time");
         ++delivered;
     });
-    require(delivered == 2, "callback clock race does not discard a valid packet");
+    require(delivered == 1, "callback clock race does not discard a valid packet");
 }
 
-void scope_rejection_precedes_dedupe_and_sessions() {
+void sessions() {
     FakeLink eth, usb;
     eth.current = {true, Role::Ethernet, 1, id(1), 101};
     usb.current = {true, Role::Usb, 1, id(1), 101};
     std::array<Link*, 2> links{&eth, &usb};
     Mesh mesh({.self = id(2), .boot = 102}, links);
     std::vector<Event> events;
-    auto p = packet(1, Scope::Neighborhood);
+
+    auto p = packet(1, 1);
     eth.inject(p, id(1));
     mesh.poll(0, collect(events));
-    require(events.empty() && mesh.stats().scope_dropped == 1, "Ethernet neighborhood rejected");
+    require(events.empty() && mesh.stats().filtered == 1, "Ethernet carries no neighbourhood message");
+
     usb.inject(p, id(1));
     mesh.poll(0, collect(events));
-    require(events.size() == 2, "rejected path cannot poison duplicate state");
+    require(events.size() == 1, "a refused copy leaves no duplicate record");
+
     ++p.id.sequence;
     p.domain = 1;
     usb.inject(p, id(1));
     mesh.poll(0, collect(events));
-    require(events.size() == 2 && mesh.stats().wrong_domain == 1, "wrong domain");
+    require(events.size() == 1 && mesh.stats().wrong_domain == 1, "wrong domain");
+
     p.domain = 0;
     usb.current.generation = 2;
     usb.inject(p, id(1), 0, 1);
     mesh.poll(0, collect(events));
     require(mesh.stats().stale_session == 1, "old session callback rejected");
+
     usb.inject(p, id(9), 0, 2);
     mesh.poll(0, collect(events));
     require(mesh.stats().stale_session == 2, "peer binding checked");
+
     usb.current.peer_boot = 999;
     mesh.poll(0, collect(events));
     require(mesh.stats().identity_conflicts == 2, "conflicting live incarnations quarantined on both links");
+
     usb.current.up = false;
     ++p.id.sequence;
     eth.inject(p, id(1));
     mesh.poll(0, collect(events));
-    require(mesh.stats().scope_dropped == 2, "remaining session resumes once conflict leaves");
+    require(mesh.stats().filtered == 2, "remaining session resumes once conflict leaves");
+
+    FakeLink radio_only, ethernet;
+    radio_only.current.role = Role::Radio;
+    ethernet.current = {true, Role::Ethernet, 1, id(1), 101};
+    std::array<Link*, 2> routed{&radio_only, &ethernet};
+    Mesh::Config config{.self = id(2), .boot = 102};
+    config.routes[static_cast<unsigned>(Kind::Root)] = link(Role::Radio);
+    Mesh limited(config, routed);
+    auto root = packet();
+    root.kind = Kind::Root;
+    ethernet.inject(root, id(1));
+    limited.poll(0, collect(events));
+    require(limited.stats().filtered == 1, "a link its kind may not use refuses a message");
+
+    radio_only.inject(root, id(1));
+    limited.poll(1, collect(events));
+    require(radio_only.sent.size() == 1 && ethernet.sent.empty(), "and it goes out only on the links its kind may use");
+
+    const auto refused = [&](Kind kind, std::uint8_t ttl) {
+        try {
+            limited.send({.kind = kind, .ttl = ttl}, forty_two);
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+
+        return false;
+    };
+
+    require(refused(Kind::Root, 0) && refused(Kind::Root, 1) && refused(Kind::Flood, 0) && refused(Kind::Flood, 64),
+            "a message toward the root has a TTL of at least 2, any other of 1 to 63");
+    require(limited.send({.kind = Kind::Root, .ttl = 2}, forty_two) == SendResult::Queued &&
+                limited.send({.kind = Kind::Flood, .ttl = 63}, forty_two) == SendResult::Queued,
+            "TTLs in range are taken");
+
+    require(limited.send({.kind = Kind::Neighborhood, .ttl = 5}, forty_two) == SendResult::Queued,
+            "a neighbourhood message ignores the TTL it is given");
 }
 
-void nondominated_paths() {
+void more_hops_left() {
     FakeLink incoming, outgoing;
-    incoming.current = {true, Role::Usb, 1, id(3), 103};
-    outgoing.current = {true, Role::Usb, 1, id(4), 104};
+    incoming.current = {true, Role::Ethernet, 1, id(3), 103};
+    outgoing.current = {true, Role::Ethernet, 1, id(4), 104};
     std::array<Link*, 2> links{&incoming, &outgoing};
     Mesh mesh({.self = id(2), .boot = 102}, links);
-    auto p = packet(1, Scope::Neighborhood);
-    p.physical_limit = 4;
-    p.path = {0, 0, 3};
     std::vector<Event> events;
+
+    auto p = packet(1, 3);
+    p.ttl = 1;
+    p.physical = 2;
     incoming.inject(p, id(3));
     mesh.poll(0, collect(events));
-    require(events.size() == 2 && outgoing.sent.empty(), "cheapest exhausted path delivered but cannot forward");
-    p.path = {1, 1, 1};
+    require(events.size() == 1 && outgoing.sent.empty(), "a copy with its last hop is delivered and not passed on");
+
+    p.ttl = 3;
+    p.physical = 1;
     incoming.inject(p, id(3));
     mesh.poll(0, collect(events));
-    require(events.size() == 2 && outgoing.sent.size() == 1, "costlier path with physical capacity remains useful");
-    require(outgoing.sent[0].path.physical == 2 && outgoing.sent[0].path.cost == 1, "receiver charges the hop once");
+    require(events.size() == 1 && outgoing.sent.empty() && mesh.stats().duplicates == 1,
+            "as with Flood, a later copy is a duplicate even with more hops left");
+
+    auto q = packet(1, 3);
+    q.id.sequence = 1;
+    q.physical = 1;
+    incoming.inject(q, id(3));
+    mesh.poll(0, collect(events));
+    require(events.size() == 2 && outgoing.sent.size() == 1, "a first copy with hops left goes on");
+    require(outgoing.sent[0].ttl == 2 && outgoing.sent[0].physical == 2, "the receiver charged the hop once");
     require(incoming.sent.empty(), "point-to-point ingress is not reflected");
 }
 
-void queues_and_pacing() {
+void own_messages() {
     FakeLink radio;
     radio.current.role = Role::Radio;
     radio.result = TransmitResult::Busy;
@@ -199,161 +290,192 @@ void queues_and_pacing() {
     Mesh mesh({.self = id(1), .boot = 101}, links);
     const std::array<std::uint8_t, 1> payload{7};
     mesh.poll(100, {});
-    require(mesh.writable() && mesh.send({.scope = Scope::Mesh, .generation = 9}, payload) == SendResult::Queued,
+    require(mesh.writable() && mesh.send({.kind = Kind::Flood, .ttl = 3, .generation = 9}, payload) ==
+                                   SendResult::Queued,
             "local admission");
+
     mesh.poll(100, {});
     mesh.cancel_local(9);
     radio.result = TransmitResult::Accepted;
     mesh.poll(100, {});
     require(radio.sent.empty() && mesh.stats().cancelled == 1, "cancel pending run traffic");
-    for (unsigned i = 0; i < 8; ++i)
-        require(mesh.send({.scope = Scope::Mesh, .priority = static_cast<std::uint8_t>(8 - i)}, payload) ==
+
+    for (unsigned i = 0; i < 4; ++i)
+        require(mesh.send({.kind = Kind::Flood, .ttl = 3, .priority = static_cast<std::uint8_t>(8 - i)}, payload) ==
                     SendResult::Queued,
                 "queue frame");
 
+    require(!mesh.writable() && mesh.send({}, payload) == SendResult::Busy, "own messages beyond the share are refused");
+
     mesh.poll(100, {});
-    require(radio.sent.size() == 4, "radio burst limited to four");
-    mesh.poll(100, {});
-    require(radio.sent.size() == 4, "repeated poll does not mint tokens");
-    mesh.poll(350, {});
-    require(radio.sent.size() == 5, "four frames per second");
-    require(radio.sent.front().id.sequence == 8, "local priority precedes FIFO");
-    mesh.poll(2100, {});
-    require(mesh.stats().expired == 3, "expired queued work is dropped");
+    require(radio.sent.size() == 4, "own messages are not paced by the mesh");
+    require(radio.sent.front().priority == 5 && radio.sent.back().priority == 8, "the most urgent goes first");
+
+    const std::vector<std::uint8_t> large(payload_bytes, 1);
+    require(mesh.send({}, large) == SendResult::Queued, "a largest message is admitted");
+    require(mesh.send({}, std::vector<std::uint8_t>(payload_bytes + 1)) == SendResult::TooLarge, "too large");
 
     FakeLink down;
     down.current = {false, Role::Usb, 1, id(2), 102};
     std::array<Link*, 1> disconnected{&down};
     Mesh waiting({.self = id(1), .boot = 101}, disconnected);
     waiting.poll(0, {});
-    for (unsigned i = 0; i < Mesh::packet_capacity; ++i) {
-        require(waiting.writable(), "credit before send");
-        require(waiting.send({}, payload) == SendResult::Queued, "credit guarantees admission with no live link");
-    }
+    for (unsigned i = 0; i < 4; ++i)
+        require(waiting.send({}, payload) == SendResult::Queued, "admission with no live link");
 
-    require(!waiting.writable() && waiting.send({}, payload) == SendResult::Busy, "pool bounded");
-    waiting.poll(2000, {});
-    require(waiting.writable() && waiting.stats().expired == 16, "disconnected backlog expires");
-    waiting.send({}, payload);
+    waiting.poll(60000, {});
+    require(!waiting.writable() && waiting.stats().expired == 0, "own messages never expire");
+
     down.current.up = true;
     ++down.current.generation;
-    waiting.poll(2001, {});
-    require(down.sent.size() == 1, "unscheduled local work can use a newly available link");
     down.result = TransmitResult::Busy;
-    waiting.send({}, payload);
-    waiting.poll(2001, {});
+    waiting.poll(60001, {});
     down.current.up = false;
     ++down.current.generation;
-    waiting.poll(2002, {});
+    waiting.poll(60002, {});
     down.current.up = true;
     ++down.current.generation;
     down.result = TransmitResult::Accepted;
-    waiting.poll(2003, {});
-    require(down.sent.size() == 1, "scheduled transport work is not replayed after reconnect");
+    waiting.poll(60003, {});
+    require(down.sent.size() == 4 && waiting.writable(), "own messages survive a reconnect and go out");
 }
 
-struct Network {
+void forwarding_budget_and_priorities() {
+    FakeLink ingress, radio;
+    ingress.current = {true, Role::Ethernet, 1, id(9), 109};
+    radio.current.role = Role::Radio;
+    std::array<Link*, 2> links{&ingress, &radio};
+    Mesh mesh({.self = id(2), .boot = 102, .forward_bytes_per_second = 1000, .forward_burst_bytes = 1600}, links);
+    mesh.poll(0, {});
+
+    const std::vector<std::uint8_t> big(500, 5);
+    for (unsigned n = 0; n < 6; ++n) {
+        auto p = packet(9);
+        p.id.sequence = n;
+        p.priority = static_cast<std::uint8_t>(n % 2 ? 3 : 6);
+        p.payload = big;
+        ingress.inject(p, id(9));
+    }
+
+    mesh.poll(0, {});
+    require(radio.sent.size() == 3, "forwarding is paced by bytes: a burst of 1,600 sends three of 517");
+    require(radio.sent[0].priority == 3 && radio.sent[1].priority == 3 && radio.sent[2].priority == 3,
+            "the most urgent forwarded go first");
+
+    const std::array<std::uint8_t, 1> bytes{7};
+    require(mesh.send({.kind = Kind::Flood, .ttl = 3, .priority = 9}, bytes) == SendResult::Queued, "own message");
+    mesh.poll(10, {});
+    require(radio.sent.size() == 4 && radio.sent[3].id.origin == id(2), "own messages pass a spent budget");
+
+    mesh.poll(600, {});
+    require(radio.sent.size() == 5, "the budget refills");
+
+    mesh.poll(5000, {});
+    require(mesh.stats().expired == 2, "forwarded datagrams expire");
+
+    // A full pool drops the least urgent forwarded first.
+    FakeLink in2, out2;
+    in2.current = {true, Role::Ethernet, 1, id(9), 109};
+    out2.current = {true, Role::Ethernet, 1, id(8), 108};
+    out2.result = TransmitResult::Busy;
+    std::array<Link*, 2> pair{&in2, &out2};
+    Mesh full({.self = id(2), .boot = 102, .arena_bytes = 4000, .packets = 8, .local_packets = 2}, pair);
+    for (unsigned n = 0; n < 8; ++n) {
+        auto p = packet(9);
+        p.id.sequence = n;
+        p.priority = static_cast<std::uint8_t>(n < 4 ? 9 : 2);
+        p.payload = big;
+        in2.inject(p, id(9));
+    }
+
+    full.poll(0, {});
+    require(full.stats().evicted > 0 && full.writable(), "urgent forwarded evict less urgent ones; own room stays");
+
+    out2.result = TransmitResult::Accepted;
+    full.poll(1, {});
+    for (const auto& s : out2.sent)
+        require(s.priority == 2, "only the urgent ones remain");
+}
+
+struct Graph {
     struct Node {
         std::vector<std::unique_ptr<FakeLink>> ports;
         std::unique_ptr<Mesh> mesh;
         std::vector<Event> events;
     };
+
     std::vector<Node> nodes;
-    explicit Network(unsigned n) : nodes(n) {}
+    explicit Graph(unsigned n) : nodes(n) {}
+
     void edge(unsigned a, unsigned b, Role role) {
         auto x = std::make_unique<FakeLink>(), y = std::make_unique<FakeLink>();
         x->current = {true, role, 1, id(b + 1), 101 + b};
         y->current = {true, role, 1, id(a + 1), 101 + a};
         auto* xp = x.get();
         auto* yp = y.get();
-        xp->output = [=](auto bytes, auto now) { yp->inject(*decode(bytes), id(a + 1), now); };
-        yp->output = [=](auto bytes, auto now) { xp->inject(*decode(bytes), id(b + 1), now); };
+        xp->output = [=](auto bytes, auto now) { yp->inject_bytes(bytes, id(a + 1), now); };
+        yp->output = [=](auto bytes, auto now) { xp->inject_bytes(bytes, id(b + 1), now); };
         nodes[a].ports.push_back(std::move(x));
         nodes[b].ports.push_back(std::move(y));
     }
 
-    void start(std::uint8_t cap = 32) {
+    void start() {
         for (unsigned i = 0; i < nodes.size(); ++i) {
             std::vector<Link*> ports;
             for (auto& p : nodes[i].ports)
                 ports.push_back(p.get());
 
-            nodes[i].mesh =
-                std::make_unique<Mesh>(Mesh::Config{.self = id(i + 1), .boot = 101 + i, .physical_limit = cap}, ports);
+            nodes[i].mesh = std::make_unique<Mesh>(
+                Mesh::Config{.self = id(i + 1), .boot = static_cast<std::uint16_t>(101 + i)}, ports);
         }
     }
 
-    void run() {
-        for (unsigned step = 0; step < 40; ++step)
+    void run(unsigned from = 0) {
+        for (unsigned step = from; step < from + 40; ++step)
             for (auto& node : nodes)
                 node.mesh->poll(step * 250, collect(node.events));
     }
 };
 
 void graphs() {
-    for (Role role : {Role::Usb, Role::BluetoothIntermediary, Role::BluetoothPeer, Role::Ethernet}) {
-        Network net(3);
+    for (Role role : {Role::Usb, Role::Bluetooth, Role::Ethernet}) {
+        Graph net(3);
         net.edge(0, 1, Role::Radio);
         net.edge(1, 2, role);
         net.start();
         const std::array<std::uint8_t, 1> bytes{9};
-        net.nodes[0].mesh->send({.scope = Scope::Neighborhood}, bytes);
+        net.nodes[0].mesh->send({.kind = Kind::Neighborhood}, bytes);
         net.run();
-        const bool cheap = role == Role::Usb || role == Role::BluetoothIntermediary;
-        require(net.nodes[2].events.size() == (cheap ? 2u : 0u), "radio then attachment costs");
-        net.nodes[2].mesh->send({.scope = Scope::Neighborhood}, bytes);
-        // Continue a monotonic clock for the reverse direction.
-        for (unsigned step = 40; step < 80; ++step)
-            for (auto& node : net.nodes)
-                node.mesh->poll(step * 250, collect(node.events));
+        const bool same_device = role == Role::Usb;
+        require(net.nodes[2].events.size() == (same_device ? 1u : 0u), "radio then attachment");
 
-        require(net.nodes[0].events.size() == (cheap ? 2u : 0u), "attachment then radio costs");
+        net.nodes[2].mesh->send({.kind = Kind::Neighborhood}, bytes);
+        net.run(40);
+        require(net.nodes[0].events.size() == (same_device ? 1u : 0u), "attachment then radio");
+
+        net.nodes[0].mesh->send({.kind = Kind::Flood, .ttl = 2}, bytes);
+        net.run(80);
+        require(net.nodes[2].events.size() == (same_device ? 2u : 1u), "a mesh message counts every link");
     }
 
-    Network cycle(4);
+    Graph cycle(4);
     cycle.edge(0, 1, Role::Usb);
     cycle.edge(1, 2, Role::Usb);
     cycle.edge(2, 0, Role::Usb);
-    cycle.edge(2, 3, Role::Ethernet);
+    cycle.edge(2, 3, Role::Radio);
     cycle.start();
     const std::array<std::uint8_t, 1> bytes{8};
-    cycle.nodes[0].mesh->send({.scope = Scope::LocalExchange}, bytes);
+    cycle.nodes[0].mesh->send({.kind = Kind::Neighborhood}, bytes);
     cycle.run();
     require(cycle.nodes[0].events.empty(), "origin ignores reflected copies");
-    require(cycle.nodes[1].events.size() == 2 && cycle.nodes[2].events.size() == 2 && cycle.nodes[3].events.size() == 1,
-            "zero cycle terminates and Ethernet gets data only");
+    require(cycle.nodes[1].events.size() == 1 && cycle.nodes[2].events.size() == 1 && cycle.nodes[3].events.size() == 1,
+            "a zero-cost cycle terminates and the radio neighbour hears it once");
+
     std::uint64_t sent = 0;
     for (auto& node : cycle.nodes)
         sent += node.mesh->stats().sent;
 
     require(sent < 20, "zero cycle finite forwarding");
-}
-
-void local_reserve_and_fairness() {
-    FakeLink ingress, radio;
-    ingress.current = {true, Role::Ethernet, 1, id(9), 109};
-    radio.current.role = Role::Radio;
-    radio.result = TransmitResult::Busy;
-    std::array<Link*, 2> links{&ingress, &radio};
-    Mesh mesh({.self = id(2), .boot = 102}, links);
-    mesh.poll(0, {});
-    for (unsigned n = 0; n < 8; ++n) {
-        auto p = packet(9, Scope::Mesh);
-        p.id.sequence = n;
-        ingress.inject(p, id(9));
-    }
-
-    mesh.poll(0, {});
-    mesh.poll(0, {});
-    require(mesh.writable(), "forwarded traffic leaves local reserve");
-    const std::array<std::uint8_t, 1> bytes{7};
-    mesh.send({.scope = Scope::Mesh}, bytes);
-    radio.result = TransmitResult::Accepted;
-    mesh.poll(0, {});
-    require(mesh.stats().egress_dropped == 4 && radio.sent.size() == 4,
-            "forwarded egress is bounded and reserves local slots");
-    require(radio.sent.front().id.origin == id(2) && radio.sent[1].id.origin == id(9),
-            "local traffic is served despite wired saturation");
 }
 
 void randomized_graphs() {
@@ -362,109 +484,118 @@ void randomized_graphs() {
     for (unsigned trial = 0; trial < 200; ++trial) {
         const unsigned n = 2 + random() % 6;
         struct Edge {
-            unsigned a, b, cost;
+            unsigned a, b;
+            Role role;
         };
+
         std::vector<Edge> edges;
         for (unsigned a = 0; a < n; ++a)
             for (unsigned b = a + 1; b < n; ++b)
                 if (random() % 100 < 35)
-                    edges.push_back({a, b, static_cast<unsigned>(random() % 3)});
+                    edges.push_back({a, b, static_cast<Role>(random() % role_count)});
 
-        for (const auto scope : {Scope::Neighborhood, Scope::LocalExchange, Scope::Mesh}) {
-            Network network(n);
+        for (const std::uint8_t ttl : {1, 3}) {
+            Graph graph(n);
             for (auto e : edges)
-                network.edge(e.a, e.b, e.cost == 0 ? Role::Usb : e.cost == 1 ? Role::BluetoothPeer : Role::Ethernet);
+                graph.edge(e.a, e.b, e.role);
 
-            network.start(6);
+            graph.start();
             const std::array<std::uint8_t, 1> payload{1};
-            network.nodes[0].mesh->send({.scope = scope, .cost_limit = 5}, payload);
+            graph.nodes[0].mesh->send({.kind = ttl == 1 ? Kind::Neighborhood : Kind::Flood, .ttl = ttl}, payload);
+
             // Vary poll ordering as well as topology; reception order must not select the wrong path.
-            std::vector<unsigned> order;
+            std::vector<unsigned> order(n);
             for (unsigned i = 0; i < n; ++i)
-                order.push_back(i);
+                order[i] = i;
 
             for (unsigned step = 0; step < 40; ++step) {
                 std::shuffle(order.begin(), order.end(), random);
                 for (auto i : order)
-                    network.nodes[i].mesh->poll(step * 10, collect(network.nodes[i].events));
+                    graph.nodes[i].mesh->poll(step * 10, collect(graph.nodes[i].events));
             }
 
             bool dropped = false;
-            for (auto& node : network.nodes) {
+            for (auto& node : graph.nodes) {
                 const auto& stats = node.mesh->stats();
                 dropped |= stats.pool_dropped || stats.egress_dropped || stats.expired || stats.seen_evicted;
             }
 
             if (dropped)
-                continue; // Queue shedding is deliberately best effort, not a shortest-path guarantee.
+                continue;
 
-            std::set<std::tuple<unsigned, unsigned, unsigned, unsigned>> seen;
-            std::deque<std::tuple<unsigned, unsigned, unsigned, unsigned>> pending{{0, 0, 0, 0}};
-            std::set<unsigned> recipients, neighbors;
+            // Exhaustive walks: the most hops left at each station. Only a first copy goes on, so a station may miss a
+            // message that a slower copy with more hops left would have brought; the walks bound who receives it.
+            std::vector<int> best(n, -1);
+            std::deque<std::pair<unsigned, int>> pending{{0, ttl}};
+            best[0] = pending.front().second;
+            std::set<unsigned> recipients;
             while (!pending.empty()) {
-                auto [at, cost, hops, positive] = pending.front();
+                auto [at, left] = pending.front();
                 pending.pop_front();
-                if (!seen.insert({at, cost, hops, positive}).second)
-                    continue;
-
-                if (at) {
-                    recipients.insert(at);
-                    if (cost <= 1 && scope != Scope::Mesh)
-                        neighbors.insert(at);
-                }
-
-                if (hops == 6)
-                    continue;
-
                 for (auto edge : edges) {
-                    unsigned to;
-                    if (edge.a == at)
-                        to = edge.b;
-                    else if (edge.b == at)
-                        to = edge.a;
-                    else
+                    if (edge.a != at && edge.b != at)
                         continue;
 
-                    if (!to)
+                    const unsigned to = edge.a == at ? edge.b : edge.a;
+                    if (to == 0)
                         continue;
 
-                    const auto next_cost = cost + edge.cost, next_positive = positive + (edge.cost != 0);
-                    const unsigned limit = scope == Scope::Neighborhood ? 1 : scope == Scope::LocalExchange ? 2 : 5;
-                    if (next_cost > limit || (scope == Scope::LocalExchange && next_positive > 1))
+                    const auto cost = link_cost(edge.role);
+                    if (ttl == 1 && cost == 2)
                         continue;
 
-                    pending.push_back({to, next_cost, hops + 1, next_positive});
+                    const bool hop = ttl != 1 || cost != 0;
+                    if (hop && left == 0)
+                        continue;
+
+                    const int next = left - hop;
+                    recipients.insert(to);
+                    if (next > best[to]) {
+                        best[to] = next;
+                        pending.push_back({to, next});
+                    }
                 }
             }
 
-            for (unsigned i = 0; i < n; ++i) {
-                unsigned data = 0, evidence = 0;
-                for (const auto& event : network.nodes[i].events) {
-                    if (event.kind == ReceiveKind::Data)
-                        ++data;
-                    else
-                        ++evidence;
-                }
+            std::set<unsigned> neighbours;
+            for (auto edge : edges)
+                if ((edge.a == 0 || edge.b == 0) && !(ttl == 1 && link_cost(edge.role) == 2))
+                    neighbours.insert(edge.a == 0 ? edge.b : edge.a);
 
-                require(data == recipients.count(i), "random graph recipients match exhaustive walks");
-                require(evidence == neighbors.count(i), "random graph evidence matches exhaustive walks");
+            for (unsigned i = 0; i < n; ++i) {
+                const auto got = graph.nodes[i].events.size();
+                if (got > recipients.count(i) || got < neighbours.count(i)) {
+                    std::cerr << "trial " << trial << " ttl " << int(ttl)  << " node " << i
+                              << " got " << graph.nodes[i].events.size() << " want " << recipients.count(i) << "\n";
+                    for (auto e : edges)
+                        std::cerr << e.a << "-" << e.b << " role " << int(e.role) << "\n";
+                }
+                require(got <= recipients.count(i) && got >= neighbours.count(i),
+                        "random graph: at most once, only where a walk reaches, always the origin's neighbours");
             }
 
             ++compared;
         }
     }
 
-    require(compared >= 500, "randomized comparison did not silently skip most topologies");
+    require(compared >= 300, "randomized comparison did not silently skip most topologies");
     std::cout << compared << " bounded graph/scope comparisons passed\n";
 }
 
 int main() {
-    delivery_and_evidence();
-    scope_rejection_precedes_dedupe_and_sessions();
-    nondominated_paths();
-    queues_and_pacing();
+    delivery();
+    sessions();
+    more_hops_left();
+    own_messages();
+    forwarding_budget_and_priorities();
     graphs();
-    local_reserve_and_fairness();
     randomized_graphs();
-    std::cout << "mesh checks passed; sizeof(Mesh)=" << sizeof(Mesh) << " bytes\n";
+
+    FakeLink radio;
+    radio.current.role = Role::Radio;
+    std::array<Link*, 1> one{&radio};
+    const Mesh::Config config{.self = id(1)};
+    Mesh mesh(config, one);
+    std::cout << "mesh checks passed; sizeof(Mesh)=" << sizeof(Mesh) << " bytes, heap with one link "
+              << mesh.heap_bytes() << " bytes\n";
 }

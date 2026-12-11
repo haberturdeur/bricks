@@ -60,7 +60,7 @@ class ConsoleWriter {
 
   private:
     struct Item {
-        std::array<std::uint8_t, datagram_bytes> bytes{};
+        std::array<std::uint8_t, stream::log_bytes> bytes{};
         std::size_t size = 0;
         std::uint64_t born = 0;
     };

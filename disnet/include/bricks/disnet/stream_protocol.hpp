@@ -4,9 +4,14 @@
 
 namespace bricks::disnet::mesh::stream {
 
-inline constexpr std::size_t record_bytes = 256;
+/// A decoded record: length, kind, body and checksum. A mesh record (two nonces and a datagram) fits.
+inline constexpr std::size_t record_bytes = 1536;
 inline constexpr std::size_t body_bytes = record_bytes - 7;
+static_assert(body_bytes >= 16 + datagram_bytes);
+/// A record with every byte escaped, between two delimiters.
 inline constexpr std::size_t encoded_bytes = 2 * record_bytes + 2;
+/// The most diagnostic bytes in one log record.
+inline constexpr std::size_t log_bytes = 224;
 enum class Kind : std::uint8_t { Hello = 1, Confirm = 2, Mesh = 3, Ping = 4, Pong = 5, Log = 6 };
 
 inline std::uint32_t crc32c(std::span<const std::uint8_t> bytes) {
@@ -101,7 +106,7 @@ class Decoder {
             }
 
             m_bytes[m_size++] = byte;
-            if (m_size == 2 && (wire::get(m_bytes, 0, 2) < 1 || wire::get(m_bytes, 0, 2) > 250))
+            if (m_size == 2 && (wire::get(m_bytes, 0, 2) < 1 || wire::get(m_bytes, 0, 2) > body_bytes + 1))
                 m_bad = true;
         }
     }
@@ -120,7 +125,7 @@ struct Hello {
     std::uint8_t version = protocol_version;
     std::uint16_t application_profile = profile;
     Role role = Role::Usb;
-    std::uint8_t cost = 0;
+    std::uint8_t reserved = 0; ///< Zero.
     std::uint16_t limit = datagram_bytes;
 };
 inline constexpr std::size_t hello_bytes = 33;
@@ -134,7 +139,7 @@ inline std::array<std::uint8_t, hello_bytes> encode_hello(const Hello& h) {
     out[26] = h.version;
     wire::put(out, 27, h.application_profile, 2);
     out[29] = static_cast<std::uint8_t>(h.role);
-    out[30] = h.cost;
+    out[30] = h.reserved;
     wire::put(out, 31, h.limit, 2);
     return out;
 }
@@ -151,7 +156,7 @@ inline std::optional<Hello> decode_hello(std::span<const std::uint8_t> bytes) {
     h.version = bytes[26];
     h.application_profile = static_cast<std::uint16_t>(wire::get(bytes, 27, 2));
     h.role = static_cast<Role>(bytes[29]);
-    h.cost = bytes[30];
+    h.reserved = bytes[30];
     h.limit = static_cast<std::uint16_t>(wire::get(bytes, 31, 2));
     return h;
 }

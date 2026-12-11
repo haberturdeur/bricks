@@ -1,71 +1,67 @@
 #pragma once
 
 #include "bricks/disnet/link.hpp"
+#include "bricks/disnet/network.hpp"
 
-#include <functional>
+#include <cstring>
 #include <stdexcept>
+#include <vector>
 
 namespace bricks::disnet::mesh {
 
-enum class ReceiveKind { Data, NeighborhoodEvidence };
-enum class SendResult { Queued, Busy, TooLarge, Exhausted };
-
-struct SendOptions {
-    Scope scope = Scope::Neighborhood;
-    StationId target = broadcast();
-    std::uint8_t cost_limit = 17;
-    std::uint8_t priority = 0;
-    std::uint32_t generation = 0;
-};
-
-struct Received {
-    ReceiveKind kind;
-    MessageId id;
-    StationId target;
-    Scope scope;
-    std::uint8_t path_cost;
-    std::uint64_t received_at_ms;
-    std::span<const std::uint8_t> payload;
-};
-
-/// Bounded weighted flooding. See docs/mixed-link-mesh.md.
-/// All methods, including adapter access, run on one main-loop thread.
+/**
+ * @brief Bounded flooding with hop limits and link-kind filters over any set of links. See docs/mixed-link-mesh.md.
+ *
+ * Queued datagrams live in one byte arena, each taking its own length. Own messages are refused (`Busy`) when they do
+ * not fit, never dropped; forwarded ones are dropped least urgent first and expire. All methods, adapter access
+ * included, run on one main-loop thread.
+ */
 class Mesh {
   public:
-    static constexpr std::size_t link_capacity = 8;
-    static constexpr std::size_t packet_capacity = 16;
-    static constexpr std::size_t local_reserve = 4;
-    static constexpr std::size_t seen_capacity = 128;
-    static constexpr std::size_t egress_capacity = 8;
-    static constexpr std::size_t input_per_link = 4;
-    static constexpr std::size_t output_per_link = 4;
-    static constexpr std::uint64_t queue_lifetime_ms = 2000;
+    static constexpr std::size_t max_links = 8;
 
     struct Config {
         StationId self{};
-        std::uint64_t boot = 0;
-        std::uint32_t domain = 0;
-        std::uint8_t physical_limit = max_physical_hops;
+        std::uint16_t boot = 0;
+        std::uint8_t domain = 0;
+        std::size_t arena_bytes = 5120;     ///< Bytes of every queued datagram together.
+        std::size_t packets = 16;           ///< Queued datagrams, own and forwarded.
+        std::size_t local_packets = 4;      ///< Own datagrams queued at once.
+        std::size_t seen = 64;              ///< Messages remembered against duplicates.
+        std::size_t input_per_link = 8;     ///< Datagrams read from a link per poll.
+        std::size_t output_per_link = 4;    ///< Datagrams written to a link per poll.
+        std::size_t forwarded_per_link = 8; ///< Forwarded datagrams waiting for one link.
+        std::uint64_t queue_lifetime_ms = 2000; ///< A forwarded datagram not sent by then is dropped.
+        /// Pace of forwarding over radio, in bytes a second and the burst; own messages are paced by their sender.
+        std::uint32_t forward_bytes_per_second = 2000;
+        std::uint32_t forward_burst_bytes = 3000;
+        /// The link kinds each message kind may use, here: on arrival and going out.
+        std::array<Links, kind_count> routes{all_links, all_links, all_links, 0};
     };
-    struct Stats {
-        std::uint64_t malformed = 0, wrong_domain = 0, stale_session = 0, scope_dropped = 0;
-        std::uint64_t duplicates = 0, conflicts = 0, seen_evicted = 0, identity_conflicts = 0;
-        std::uint64_t pool_dropped = 0, egress_dropped = 0, expired = 0, cancelled = 0;
-        std::uint64_t sent = 0, data = 0, evidence = 0;
-        std::size_t packet_high_water = 0;
-    };
-    using ReceiveHandler = std::function<void(const Received&)>;
 
-    Mesh(Config config, std::span<Link* const> links) : m_config(config), m_link_count(links.size()) {
-        if (!station_id(config.self) || config.physical_limit == 0 || config.physical_limit > max_physical_hops ||
-            links.size() > link_capacity)
+    struct Stats {
+        std::uint64_t malformed = 0, wrong_domain = 0, stale_session = 0, filtered = 0;
+        std::uint64_t duplicates = 0, conflicts = 0, seen_evicted = 0, identity_conflicts = 0;
+        std::uint64_t pool_dropped = 0, evicted = 0, egress_dropped = 0, expired = 0, cancelled = 0;
+        std::uint64_t sent = 0, data = 0;
+        std::size_t packet_high_water = 0, arena_high_water = 0;
+    };
+
+    Mesh(Config config, std::span<Link* const> links)
+        : m_config(config), m_ports(links.size()), m_packets(config.packets), m_order(config.packets),
+          m_seen(config.seen), m_arena(std::make_unique<std::uint8_t[]>(config.arena_bytes)) {
+        if (!station_id(config.self) || links.size() > max_links || config.arena_bytes < datagram_bytes ||
+            config.packets < 2 || !config.local_packets || config.local_packets >= config.packets || !config.seen ||
+            !config.input_per_link || !config.output_per_link || !config.forwarded_per_link ||
+            config.forward_burst_bytes < datagram_bytes || !config.forward_bytes_per_second)
             throw std::invalid_argument("invalid mesh configuration");
 
         for (std::size_t i = 0; i < links.size(); ++i) {
             if (!links[i] || std::find(links.begin(), links.begin() + i, links[i]) != links.begin() + i)
                 throw std::invalid_argument("null or repeated mesh link");
 
-            m_links[i].adapter = links[i];
+            m_ports[i].adapter = links[i];
+            m_ports[i].credit = config.forward_burst_bytes;
         }
     }
 
@@ -80,51 +76,50 @@ class Mesh {
         return m_stats;
     }
 
-    bool writable() const {
-        return !exhausted() && free_slot(true).has_value();
+    /** @brief Bytes this mesh took from the heap at construction, allocator overhead excluded. */
+    std::size_t heap_bytes() const {
+        return m_config.arena_bytes + m_packets.size() * (sizeof(Pending) + sizeof(std::size_t)) +
+               m_seen.size() * sizeof(Seen) + m_ports.size() * sizeof(Port);
     }
 
-    SendResult send(SendOptions options, std::span<const std::uint8_t> payload) {
+    /** @brief Whether the next own message of up to `payload_bytes` is `Queued`. */
+    bool writable() const {
+        return m_local < m_config.local_packets && free_slot() && m_config.arena_bytes - m_used >= datagram_bytes;
+    }
+
+    SendResult send(const SendOptions& options, std::span<const std::uint8_t> payload) {
         if (payload.size() > payload_bytes)
             return SendResult::TooLarge;
 
         Packet packet;
         packet.domain = m_config.domain;
-        packet.id = {m_config.self, m_config.boot, static_cast<std::uint32_t>(m_sequence)};
+        packet.id = {m_config.self, m_config.boot, m_sequence};
         packet.target = options.target;
-        packet.scope = options.scope;
-        packet.cost_limit = options.scope == Scope::Neighborhood    ? 1
-                            : options.scope == Scope::LocalExchange ? 2
-                                                                    : options.cost_limit;
-        packet.physical_limit = m_config.physical_limit;
-        packet.size = static_cast<std::uint16_t>(payload.size());
-        if (!valid(packet))
+        packet.kind = options.kind;
+        packet.ttl = options.ttl;
+        packet.priority = options.priority;
+        packet.payload = payload;
+        if (packet.kind == Kind::Neighborhood)
+            packet.ttl = 1;
+
+        if (!valid(packet) || packet.ttl == 0 || (packet.kind == Kind::Root && packet.ttl < min_root_ttl))
             throw std::invalid_argument("invalid mesh send options");
 
-        if (exhausted())
-            return SendResult::Exhausted;
-
-        const auto slot = free_slot(true);
-        if (!slot)
+        if (!writable())
             return SendResult::Busy;
 
-        std::copy(payload.begin(), payload.end(), packet.data.begin());
         ++m_sequence;
-        m_packets[*slot] = {.used = true,
-                            .local = true,
-                            .packet = packet,
-                            .born = m_now,
-                            .order = m_order++,
-                            .priority = options.priority,
-                            .generation = options.generation};
-        high_water();
+        auto& pending = admit(packet, *free_slot());
+        pending.local = true;
+        pending.generation = options.generation;
+        ++m_local;
         return SendResult::Queued;
     }
 
     void cancel_local(std::uint32_t generation) {
         for (auto& pending : m_packets) {
             if (pending.used && pending.local && pending.generation == generation) {
-                pending.used = false;
+                release(pending);
                 ++m_stats.cancelled;
             }
         }
@@ -142,12 +137,13 @@ class Mesh {
                 flag = false;
             }
         } guard{m_polling};
+
         m_now = now_ms;
         refresh_links();
         expire();
-        for (std::size_t i = 0; i < m_link_count; ++i) {
-            for (std::size_t n = 0; n < input_per_link; ++n) {
-                const auto input = m_links[i].adapter->receive();
+        for (std::size_t i = 0; i < m_ports.size(); ++i) {
+            for (std::size_t n = 0; n < m_config.input_per_link; ++n) {
+                const auto input = m_ports[i].adapter->receive();
                 if (!input)
                     break;
 
@@ -160,104 +156,197 @@ class Mesh {
                 continue;
 
             if (pending.packet.target == m_config.self) {
-                const Packet packet = pending.packet;
-                pending.used = false;
-                deliver(packet, ReceiveKind::Data, m_now, receive);
+                deliver(pending.packet, pending.packet.payload, m_now, std::nullopt, receive);
+                release(pending);
             } else {
                 schedule(pending, std::nullopt);
             }
         }
 
-        for (std::size_t i = 0; i < m_link_count; ++i)
+        for (std::size_t i = 0; i < m_ports.size(); ++i)
             transmit(i);
     }
 
   private:
     struct Pending {
         bool used = false, local = false, scheduled = false;
-        Packet packet;
+        Packet packet; ///< As it goes out; its payload lives in the arena.
+        std::size_t offset = 0, size = 0, header = 0;
         std::uint64_t born = 0, order = 0;
-        std::uint8_t priority = 0, pending_links = 0;
+        std::uint8_t links = 0; ///< Ports it still waits for.
         std::uint32_t generation = 0;
     };
+
     struct Seen {
-        bool used = false, delivered = false, evidence = false;
+        bool used = false, copied = false; ///< `copied`: a copy arrived; every later one is a duplicate.
         MessageId id;
-        std::uint64_t fingerprint = 0;
-        std::array<std::uint8_t, max_cost + 1> physical{};
+        std::uint32_t fingerprint = 0;
     };
+
     struct Port {
         Link* adapter = nullptr;
         LinkState state{};
         bool active = false, conflict = false, prefer_local = true;
-        std::uint64_t token_time = 0;
-        unsigned credits = 1000; // 250 ms of credit buys one frame; at most a four-frame burst.
+        std::uint64_t refilled = 0;
+        std::uint64_t credit = 0; ///< Bytes of forwarding it may send now, radio only.
     };
 
     Config m_config;
-    std::size_t m_link_count;
-    std::array<Port, link_capacity> m_links{};
-    std::array<Pending, packet_capacity> m_packets{};
-    std::array<Seen, seen_capacity> m_seen{};
-    std::size_t m_next_seen = 0;
-    std::uint64_t m_sequence = 0, m_now = 0, m_order = 0;
+    std::vector<Port> m_ports;
+    std::vector<Pending> m_packets;
+    std::vector<std::size_t> m_order;
+    std::vector<Seen> m_seen;
+    std::unique_ptr<std::uint8_t[]> m_arena;
+    std::size_t m_next_seen = 0, m_used = 0, m_local = 0;
+    std::uint32_t m_sequence = 0;
+    std::uint64_t m_now = 0, m_order_counter = 0;
     bool m_polling = false;
     Stats m_stats;
 
-    bool exhausted() const {
-        return m_sequence > std::numeric_limits<std::uint32_t>::max();
+    static std::uint8_t bit(std::size_t link) {
+        return static_cast<std::uint8_t>(1u << link);
     }
 
-    std::optional<std::size_t> free_slot(bool local) const {
-        for (std::size_t i = local ? 0 : local_reserve; i < m_packets.size(); ++i)
+    std::span<std::uint8_t> bytes(const Pending& pending) const {
+        return {m_arena.get() + pending.offset, pending.size};
+    }
+
+    std::optional<std::size_t> free_slot() const {
+        for (std::size_t i = 0; i < m_packets.size(); ++i)
             if (!m_packets[i].used)
                 return i;
 
         return std::nullopt;
     }
 
-    void high_water() {
-        const auto used = std::count_if(m_packets.begin(), m_packets.end(), [](const auto& p) { return p.used; });
-        m_stats.packet_high_water = std::max(m_stats.packet_high_water, static_cast<std::size_t>(used));
+    std::size_t free_slots() const {
+        return static_cast<std::size_t>(
+            std::count_if(m_packets.begin(), m_packets.end(), [](const auto& p) { return !p.used; }));
     }
 
-    static std::uint8_t bit(std::size_t link) {
-        return static_cast<std::uint8_t>(1u << link);
+    /// Where `size` bytes fit in the arena, packing it if only the gaps between datagrams are large enough.
+    std::optional<std::size_t> allocate(std::size_t size) {
+        if (m_config.arena_bytes - m_used < size)
+            return std::nullopt;
+
+        std::size_t count = 0;
+        for (std::size_t i = 0; i < m_packets.size(); ++i)
+            if (m_packets[i].used)
+                m_order[count++] = i;
+
+        std::sort(m_order.begin(), m_order.begin() + static_cast<std::ptrdiff_t>(count),
+                  [&](auto a, auto b) { return m_packets[a].offset < m_packets[b].offset; });
+
+        std::size_t cursor = 0;
+        for (std::size_t n = 0; n < count; ++n) {
+            const auto& p = m_packets[m_order[n]];
+            if (p.offset - cursor >= size)
+                return cursor;
+
+            cursor = p.offset + p.size;
+        }
+
+        if (m_config.arena_bytes - cursor >= size)
+            return cursor;
+
+        cursor = 0;
+        for (std::size_t n = 0; n < count; ++n) {
+            auto& p = m_packets[m_order[n]];
+            std::memmove(m_arena.get() + cursor, m_arena.get() + p.offset, p.size);
+            p.offset = cursor;
+            p.packet.payload = bytes(p).subspan(p.header);
+            cursor += p.size;
+        }
+
+        return cursor;
+    }
+
+    /// Copies a packet into the arena; the caller made sure it fits.
+    Pending& admit(const Packet& packet, std::size_t slot) {
+        const auto size = packet.encoded_size();
+        const auto offset = *allocate(size);
+        auto& pending = m_packets[slot];
+        pending = {.used = true, .packet = packet, .offset = offset, .size = size, .header = size - packet.payload.size(),
+                   .born = m_now, .order = m_order_counter++};
+        encode(packet, bytes(pending));
+        pending.packet.payload = bytes(pending).subspan(pending.header);
+        m_used += size;
+        m_stats.packet_high_water = std::max(m_stats.packet_high_water, m_packets.size() - free_slots());
+        m_stats.arena_high_water = std::max(m_stats.arena_high_water, m_used);
+        return pending;
+    }
+
+    void release(Pending& pending) {
+        if (!pending.used)
+            return;
+
+        pending.used = false;
+        m_used -= pending.size;
+        if (pending.local)
+            --m_local;
+    }
+
+    /// Room for a forwarded datagram of `size` bytes that leaves one own datagram's room and slot.
+    bool fits_forwarded(std::size_t size) const {
+        return free_slots() >= 2 && m_config.arena_bytes - m_used >= size + datagram_bytes;
+    }
+
+    /// The least urgent forwarded datagram, the oldest among equals, if less urgent than `priority`.
+    Pending* victim(std::uint8_t priority, std::optional<std::size_t> port = std::nullopt) {
+        Pending* worst = nullptr;
+        for (auto& p : m_packets) {
+            if (!p.used || p.local || (port && !(p.links & bit(*port))))
+                continue;
+
+            if (p.packet.priority <= priority)
+                continue;
+
+            if (!worst || p.packet.priority > worst->packet.priority ||
+                (p.packet.priority == worst->packet.priority && p.order < worst->order))
+                worst = &p;
+        }
+
+        return worst;
     }
 
     void purge_link(std::size_t index) {
         for (auto& p : m_packets) {
-            if (!p.used || !p.scheduled)
+            if (!p.used || !(p.links & bit(index)))
                 continue;
 
-            p.pending_links &= static_cast<std::uint8_t>(~bit(index));
-            if (!p.pending_links)
-                p.used = false;
+            p.links &= static_cast<std::uint8_t>(~bit(index));
+            if (p.links)
+                continue;
+
+            // Own messages are never dropped: they wait for any link again.
+            if (p.local)
+                p.scheduled = false;
+            else
+                release(p);
         }
     }
 
     void refresh_links() {
-        for (std::size_t i = 0; i < m_link_count; ++i) {
-            auto& port = m_links[i];
+        for (std::size_t i = 0; i < m_ports.size(); ++i) {
+            auto& port = m_ports[i];
             port.adapter->poll(m_now);
             const auto state = port.adapter->state();
             if (state != port.state) {
                 purge_link(i);
                 port.state = state;
-                // Reconnects do not mint a new radio burst: pacing belongs to this physical adapter.
             }
 
-            port.active = state.up && link_cost(state.role).has_value() &&
+            port.active = state.up && known(state.role) &&
                           (state.role == Role::Radio || (station_id(state.peer) && state.peer != m_config.self));
         }
 
         // Reject colliding live incarnations symmetrically; no registration-order winner.
-        for (std::size_t i = 0; i < m_link_count; ++i) {
-            auto& port = m_links[i];
+        for (std::size_t i = 0; i < m_ports.size(); ++i) {
+            auto& port = m_ports[i];
             bool conflict = false;
             if (port.state.up && port.state.role != Role::Radio) {
-                for (std::size_t j = 0; j < m_link_count; ++j) {
-                    const auto& other = m_links[j].state;
+                for (std::size_t j = 0; j < m_ports.size(); ++j) {
+                    const auto& other = m_ports[j].state;
                     if (i != j && other.up && other.role != Role::Radio && other.peer == port.state.peer &&
                         other.peer_boot != port.state.peer_boot)
                         conflict = true;
@@ -277,8 +366,8 @@ class Mesh {
 
     void expire() {
         for (auto& pending : m_packets) {
-            if (pending.used && m_now - pending.born >= queue_lifetime_ms) {
-                pending.used = false;
+            if (pending.used && !pending.local && m_now - pending.born >= m_config.queue_lifetime_ms) {
+                release(pending);
                 ++m_stats.expired;
             }
         }
@@ -290,32 +379,43 @@ class Mesh {
                 return seen;
 
         auto& seen = m_seen[m_next_seen];
-        m_next_seen = (m_next_seen + 1) % seen_capacity;
+        m_next_seen = (m_next_seen + 1) % m_seen.size();
         if (seen.used)
             ++m_stats.seen_evicted;
 
-        seen = {};
-        seen.used = true;
-        seen.id = packet.id;
-        seen.fingerprint = fingerprint(packet);
-        seen.physical.fill(255);
+        seen = {.used = true, .id = packet.id, .fingerprint = fingerprint(packet)};
         return seen;
     }
 
+    /// Whether a packet as it is may go out on a link of this kind.
+    bool routes(const Packet& packet, Role role) const {
+        return (m_config.routes[static_cast<unsigned>(packet.kind)] & link(role)) && forwards(packet, role);
+    }
+
+    bool radio_only() const {
+        return std::all_of(m_ports.begin(), m_ports.end(), [](const Port& p) { return p.state.role == Role::Radio; });
+    }
+
+    /// Whether a packet as received may still go out on one of this station's links.
+    bool forwardable(const Packet& packet, std::optional<std::size_t> ingress) const {
+        for (std::size_t i = 0; i < m_ports.size(); ++i) {
+            const auto& port = m_ports[i];
+            if (port.active && !(ingress == i && port.state.role != Role::Radio) && routes(packet, port.state.role))
+                return true;
+        }
+
+        return false;
+    }
+
     void accept(std::size_t index, const LinkPacket& input, const ReceiveHandler& receive) {
-        const auto& port = m_links[index];
+        const auto& port = m_ports[index];
         if (!port.active || input.generation != port.state.generation || !station_id(input.previous_hop) ||
             (port.state.role != Role::Radio && input.previous_hop != port.state.peer)) {
             ++m_stats.stale_session;
             return;
         }
 
-        if (input.size > input.data.size()) {
-            ++m_stats.malformed;
-            return;
-        }
-
-        auto packet = decode(std::span(input.data).first(input.size));
+        auto packet = decode(input.data);
         if (!packet) {
             ++m_stats.malformed;
             return;
@@ -331,137 +431,164 @@ class Mesh {
 
         if (packet->id.origin == m_config.self ||
             (port.state.role != Role::Radio && packet->id.origin == port.state.peer &&
-             packet->id.boot != port.state.peer_boot)) {
+             packet->id.boot != static_cast<std::uint16_t>(port.state.peer_boot))) {
             ++m_stats.identity_conflicts;
             return;
         }
 
-        if (!traverse(*packet, *link_cost(port.state.role))) {
-            ++m_stats.scope_dropped;
+        if (!(m_config.routes[static_cast<unsigned>(packet->kind)] & link(port.state.role)) ||
+            !traverse(*packet, port.state.role)) {
+            ++m_stats.filtered;
             return;
         }
 
-        auto& seen = remember(*packet);
-        if (seen.fingerprint != fingerprint(*packet)) {
-            ++m_stats.conflicts;
-            return;
-        }
+        const bool local = packet->target == broadcast() || packet->target == m_config.self;
+        const bool onward = packet->target != m_config.self && forwardable(*packet, index);
+        bool data = local;
+        // Over radio alone, a copy straight from its origin that goes no further cannot come again: nothing to remember.
+        if (onward || packet->physical > 1 || !radio_only()) {
+            auto& seen = remember(*packet);
+            if (seen.fingerprint != fingerprint(*packet)) {
+                ++m_stats.conflicts;
+                return;
+            }
 
-        for (unsigned cost = 0; cost <= packet->path.cost; ++cost) {
-            if (seen.physical[cost] <= packet->path.physical) {
+            // As Flood: only the first copy counts, even if a later one has more hops left.
+            if (seen.copied) {
                 ++m_stats.duplicates;
                 return;
             }
+
+            seen.copied = true;
         }
 
-        seen.physical[packet->path.cost] = packet->path.physical;
-        const bool local = packet->target == broadcast() || packet->target == m_config.self;
-        const bool data = local && !seen.delivered;
-        const bool evidence = local && !seen.evidence && packet->scope != Scope::Mesh && packet->path.cost <= 1;
-        seen.delivered |= data;
-        seen.evidence |= evidence;
-        // Schedule before callbacks, which may reserve local storage or cancel queued work.
-        if (packet->target != m_config.self) {
-            const auto slot = free_slot(false);
-            if (slot) {
-                auto& pending = m_packets[*slot];
-                pending = {.used = true, .packet = *packet, .born = m_now, .order = m_order++};
-                schedule(pending, index);
-                // Forwarded packets never wait for a future attachment.
-                if (!pending.scheduled)
-                    pending.used = false;
-
-                high_water();
-            } else {
-                ++m_stats.pool_dropped;
-            }
-        }
+        // Schedule before callbacks, which may send or cancel queued work.
+        if (onward)
+            forward(*packet, index);
 
         // A callback may run just after this poll sampled its clock. Never expose a future timestamp.
         const auto received_at = std::min(input.received_at_ms, m_now);
+        const bool heard_from_origin =
+            port.state.role == Role::Radio && packet->physical == 1 && input.previous_hop == packet->id.origin;
         if (data)
-            deliver(*packet, ReceiveKind::Data, received_at, receive);
-
-        if (evidence)
-            deliver(*packet, ReceiveKind::NeighborhoodEvidence, received_at, receive);
+            deliver(*packet, packet->payload, received_at, heard_from_origin ? input.rssi : std::nullopt, receive);
     }
 
-    void deliver(const Packet& p, ReceiveKind kind, std::uint64_t received_at, const ReceiveHandler& handler) {
-        if (kind == ReceiveKind::Data)
-            ++m_stats.data;
-        else
-            ++m_stats.evidence;
+    void forward(const Packet& packet, std::size_t ingress) {
+        const auto size = packet.encoded_size();
+        while (!fits_forwarded(size)) {
+            auto* worst = victim(packet.priority);
+            if (!worst) {
+                ++m_stats.pool_dropped;
+                return;
+            }
 
+            release(*worst);
+            ++m_stats.evicted;
+        }
+
+        auto& pending = admit(packet, *free_slot());
+        schedule(pending, ingress);
+        // Forwarded packets never wait for a future attachment.
+        if (!pending.links)
+            release(pending);
+    }
+
+    void deliver(const Packet& p, std::span<const std::uint8_t> payload, std::uint64_t received_at,
+                 std::optional<std::int8_t> rssi, const ReceiveHandler& handler) {
+        ++m_stats.data;
         if (handler)
-            handler({kind, p.id, p.target, p.scope, p.path.cost, received_at, p.payload()});
+            handler({p.id, p.target, p.kind, p.ttl, p.physical, p.priority, received_at, rssi, payload});
     }
 
     void schedule(Pending& pending, std::optional<std::size_t> ingress) {
-        for (std::size_t i = 0; i < m_link_count; ++i) {
-            const auto& port = m_links[i];
-            if (!port.active || (ingress == i && port.state.role != Role::Radio))
-                continue;
-
-            Packet next = pending.packet;
-            if (!traverse(next, *link_cost(port.state.role)))
+        for (std::size_t i = 0; i < m_ports.size(); ++i) {
+            const auto& port = m_ports[i];
+            if (!port.active || (ingress == i && port.state.role != Role::Radio) ||
+                !routes(pending.packet, port.state.role))
                 continue;
 
             pending.scheduled = true;
-            const auto count = std::count_if(m_packets.begin(), m_packets.end(),
-                                             [i](const auto& p) { return p.used && (p.pending_links & bit(i)); });
-            const auto forwarded = std::count_if(m_packets.begin(), m_packets.end(), [i](const auto& p) {
-                return p.used && !p.local && (p.pending_links & bit(i));
-            });
-            if (count < static_cast<int>(egress_capacity) &&
-                (pending.local || forwarded < static_cast<int>(egress_capacity / 2)))
-                pending.pending_links |= bit(i);
-            else
-                ++m_stats.egress_dropped;
-        }
+            if (pending.local) {
+                pending.links |= bit(i);
+                continue;
+            }
 
-        if (pending.scheduled && !pending.pending_links)
-            pending.used = false;
+            const auto waiting = std::count_if(m_packets.begin(), m_packets.end(), [i](const auto& p) {
+                return p.used && !p.local && (p.links & bit(i));
+            });
+            if (waiting < static_cast<std::ptrdiff_t>(m_config.forwarded_per_link)) {
+                pending.links |= bit(i);
+                continue;
+            }
+
+            auto* worst = victim(pending.packet.priority, i);
+            if (!worst) {
+                ++m_stats.egress_dropped;
+                continue;
+            }
+
+            worst->links &= static_cast<std::uint8_t>(~bit(i));
+            if (!worst->links)
+                release(*worst);
+
+            ++m_stats.egress_dropped;
+            pending.links |= bit(i);
+        }
     }
 
-    std::optional<std::size_t> choose(std::size_t index, bool local) const {
-        std::optional<std::size_t> best;
-        for (std::size_t i = 0; i < m_packets.size(); ++i) {
-            const auto& p = m_packets[i];
-            if (!p.used || p.local != local || !(p.pending_links & bit(index)))
+    /// The most urgent datagram waiting for a port; local and forwarded take turns among equals, then FIFO.
+    Pending* choose(std::size_t index, bool forwarded_allowed) {
+        auto& port = m_ports[index];
+        Pending* best = nullptr;
+        for (auto& p : m_packets) {
+            if (!p.used || !(p.links & bit(index)) || (!p.local && !forwarded_allowed))
                 continue;
 
-            if (!best || (local && p.priority < m_packets[*best].priority) ||
-                ((!local || p.priority == m_packets[*best].priority) && p.order < m_packets[*best].order))
-                best = i;
+            if (!best || p.packet.priority < best->packet.priority) {
+                best = &p;
+                continue;
+            }
+
+            if (p.packet.priority > best->packet.priority)
+                continue;
+
+            if (p.local != best->local) {
+                if (p.local == port.prefer_local)
+                    best = &p;
+
+                continue;
+            }
+
+            if (p.order < best->order)
+                best = &p;
         }
 
         return best;
     }
 
     void transmit(std::size_t index) {
-        auto& port = m_links[index];
+        auto& port = m_ports[index];
         if (!port.active)
             return;
 
         const bool radio = port.state.role == Role::Radio;
         if (radio) {
-            const auto gained = std::min<std::uint64_t>(1000, m_now - port.token_time);
-            port.credits = static_cast<unsigned>(std::min<std::uint64_t>(1000, port.credits + gained));
-            port.token_time = m_now;
+            const auto gained = (m_now - port.refilled) * m_config.forward_bytes_per_second / 1000;
+            port.credit = std::min<std::uint64_t>(m_config.forward_burst_bytes, port.credit + gained);
+            port.refilled = m_now;
         }
 
-        for (std::size_t n = 0; n < output_per_link && (!radio || port.credits >= 250); ++n) {
-            auto selected = choose(index, port.prefer_local);
-            if (!selected)
-                selected = choose(index, !port.prefer_local);
+        for (std::size_t n = 0; n < m_config.output_per_link; ++n) {
+            auto* selected = choose(index, true);
+            if (selected && !selected->local && radio && port.credit < selected->size)
+                selected = choose(index, false);
 
             if (!selected)
                 break;
 
-            auto& p = m_packets[*selected];
-            std::array<std::uint8_t, datagram_bytes> bytes{};
-            const auto size = encode(p.packet, bytes);
-            const auto result = port.adapter->transmit(std::span(bytes).first(*size), m_now);
+            auto& p = *selected;
+            const auto result = port.adapter->transmit(bytes(p), m_now);
             if (result == TransmitResult::Busy)
                 break;
 
@@ -471,16 +598,18 @@ class Mesh {
                 break;
             }
 
-            if (radio)
-                port.credits -= 250;
+            if (radio && !p.local)
+                port.credit -= p.size;
 
             port.prefer_local = !p.local;
             ++m_stats.sent;
-            p.pending_links &= static_cast<std::uint8_t>(~bit(index));
-            if (!p.pending_links)
-                p.used = false;
+            p.links &= static_cast<std::uint8_t>(~bit(index));
+            if (!p.links)
+                release(p);
         }
     }
 };
+
+static_assert(Network<Mesh>);
 
 } // namespace bricks::disnet::mesh

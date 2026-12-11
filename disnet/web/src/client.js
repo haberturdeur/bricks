@@ -1,25 +1,25 @@
 import { Session } from "./session.js";
-import { Scope, BROADCAST, stationId, integer, u64, randomNonce, bytes,
+import { PacketKind, BROADCAST, PAYLOAD_BYTES, MAX_TTL, stationId, integer, u64, randomNonce, bytes,
   encodePacket, decodePacket, traverse, immutablePacket, equalBytes } from "./protocol.js";
 
 /** A single-attachment leaf station. It receives routed packets but never forwards transit traffic. */
 export class MeshClient extends EventTarget {
-  #self; #boot; #domain; #physicalLimit; #clock; #nonce; #autoPoll;
+  #self; #boot; #domain; #clock; #nonce; #autoPoll;
   #session = null; #transport = null; #timer; #epoch = 0; #sequence = 0; #announced = false;
   #queue = []; #seen = new Map(); #pumping = false;
-  stats = { malformed: 0, wrongDomain: 0, identityConflicts: 0, scopeDropped: 0,
-    conflicts: 0, duplicates: 0, seenEvicted: 0, expired: 0, sent: 0, data: 0, evidence: 0 };
-  constructor({ self, domain = 0, boot = randomNonce(), physicalLimit = 32,
+  stats = { malformed: 0, wrongDomain: 0, identityConflicts: 0, filtered: 0,
+    conflicts: 0, duplicates: 0, seenEvicted: 0, expired: 0, sent: 0, data: 0 };
+  constructor({ self, domain = 0, boot = randomNonce(),
     clock = () => performance.now(), nonce = randomNonce, autoPoll = true }) {
     super(); this.#self = stationId(self); this.#boot = u64(boot);
-    this.#domain = integer(domain, 0, 0xffffffff); this.#physicalLimit = integer(physicalLimit, 1, 32);
+    this.#domain = integer(domain, 0, 255);
     this.#clock = clock; this.#nonce = nonce; this.#autoPoll = autoPoll;
   }
   get self() { return this.#self; }
   get boot() { return this.#boot; }
   get ready() { return this.#session?.ready ?? false; }
   get peer() { return this.#session?.peer ?? null; }
-  get writable() { return this.ready && this.#queue.length < 4 && this.#sequence <= 0xffffffff; }
+  get writable() { return this.ready && this.#queue.length < 4; }
   #event(type, detail) { this.dispatchEvent(new CustomEvent(type, { detail })); }
   /** Takes ownership of an opened transport. A reconnect always creates a new session nonce. */
   connect(transport) {
@@ -47,17 +47,19 @@ export class MeshClient extends EventTarget {
     if (transport) this.#event("state", { state: "disconnected", reason });
     return Promise.resolve().then(() => transport?.close(reason)).catch(error => this.#event("error", error));
   }
-  send(payload, { scope = Scope.Neighborhood, target = BROADCAST, costLimit = 17 } = {}) {
+  /** A neighbourhood message has TTL 1; one toward the root at least 2. */
+  send(payload, { kind = PacketKind.Neighborhood, ttl = 1, target = BROADCAST, priority = 0 } = {}) {
     bytes(payload);
-    if (payload.length > 184) return "TooLarge";
-    if (this.#sequence > 0xffffffff) return "Exhausted";
-    const packet = { domain: this.#domain, origin: this.#self, boot: this.#boot, sequence: this.#sequence,
-      target: stationId(target, true), scope, costLimit: scope === Scope.Neighborhood ? 1 : scope === Scope.LocalExchange ? 2 : costLimit,
-      cost: 0, positive: 0, physical: 0, physicalLimit: this.#physicalLimit, payload: payload.slice() };
+    if (payload.length > PAYLOAD_BYTES) return "TooLarge";
+    integer(kind, 0, 2, "kind");
+    ttl = kind === PacketKind.Neighborhood ? 1 : integer(ttl, kind === PacketKind.Root ? 2 : 1, MAX_TTL, "TTL");
+    const packet = { domain: this.#domain, origin: this.#self, boot: Number(this.#boot & 0xffffn), sequence: this.#sequence,
+      target: stationId(target, true), kind, ttl, physical: 0, priority: integer(priority, 0, 15, "priority"),
+      payload: payload.slice() };
     const data = encodePacket(packet);
     if (!this.ready) return "NotReady";
     if (this.#queue.length >= 4) return "Busy";
-    this.#queue.push({ packet, data, born: this.#clock() }); ++this.#sequence;
+    this.#queue.push({ packet, data, born: this.#clock() }); this.#sequence = (this.#sequence + 1) >>> 0;
     this.poll(); return "Queued";
   }
   poll() {
@@ -110,27 +112,27 @@ export class MeshClient extends EventTarget {
     const decoded = decodePacket(input.bytes);
     if (!decoded) { this.stats.malformed++; return; }
     if (decoded.domain !== this.#domain) { this.stats.wrongDomain++; return; }
-    if (decoded.origin === this.#self && decoded.boot === this.#boot) return;
-    if (decoded.origin === this.#self || (decoded.origin === input.previousHop && decoded.boot !== input.peerBoot)) {
+    const boot = Number(this.#boot & 0xffffn);
+    if (decoded.origin === this.#self && decoded.boot === boot) return;
+    if (decoded.origin === this.#self ||
+        (decoded.origin === input.previousHop && decoded.boot !== Number(input.peerBoot & 0xffffn))) {
       this.stats.identityConflicts++; return;
     }
     const p = traverse(decoded, role);
-    if (!p) { this.stats.scopeDropped++; return; }
+    if (!p) { this.stats.filtered++; return; }
     const key = `${p.origin}:${p.boot}:${p.sequence}`, fingerprint = immutablePacket(p);
     let seen = this.#seen.get(key);
     if (seen && !equalBytes(seen.fingerprint, fingerprint)) { this.stats.conflicts++; return; }
     if (!seen) {
       if (this.#seen.size === 128) { this.#seen.delete(this.#seen.keys().next().value); this.stats.seenEvicted++; }
-      seen = { fingerprint, data: false, evidence: false }; this.#seen.set(key, seen);
+      seen = { fingerprint, copied: false }; this.#seen.set(key, seen);
     }
+    // Only the first copy counts, as in the C++ mesh.
+    if (seen.copied) { this.stats.duplicates++; return; }
+    seen.copied = true;
     const local = p.target === BROADCAST || p.target === this.#self;
-    const data = local && !seen.data;
-    const evidence = local && !seen.evidence && p.scope !== Scope.Mesh && p.cost <= 1;
-    seen.data ||= data; seen.evidence ||= evidence;
-    if (!data && !evidence) this.stats.duplicates++;
-    const epoch = this.#epoch;
+    const data = local;
     if (data) { this.stats.data++; this.#event("message", { ...p, payload: p.payload.slice(), receivedAt: input.receivedAt }); }
-    if (epoch === this.#epoch && evidence) { this.stats.evidence++; this.#event("neighborhood", { ...p, receivedAt: input.receivedAt }); }
   }
 }
 

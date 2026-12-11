@@ -13,13 +13,22 @@
 namespace bricks::disnet::mesh {
 
 using StationId = MacAddress;
-inline constexpr std::size_t header_bytes = 40;
-inline constexpr std::size_t payload_bytes = 184;
-inline constexpr std::size_t datagram_bytes = header_bytes + payload_bytes;
-inline constexpr std::uint8_t protocol_version = 2;
-inline constexpr std::uint16_t profile = 1;
-inline constexpr std::uint8_t max_cost = 32;
-inline constexpr std::uint8_t max_physical_hops = 32;
+/// Fixed header: flags, domain, origin, boot, sequence, kind with TTL, hop count and priority.
+inline constexpr std::size_t header_bytes = 17;
+/// A final target follows the header only for unicast.
+inline constexpr std::size_t target_bytes = 6;
+/// The application payload limit on every link: one ESP-NOW v2 frame (1470 bytes) less a unicast header.
+inline constexpr std::size_t payload_bytes = 1447;
+inline constexpr std::size_t datagram_bytes = header_bytes + target_bytes + payload_bytes;
+inline constexpr std::uint8_t protocol_version = 3;
+inline constexpr std::uint16_t profile = 2;
+/// The least TTL a message toward the root is sent with.
+inline constexpr std::uint8_t min_root_ttl = 2;
+/// The largest TTL, in hops.
+inline constexpr std::uint8_t max_ttl = 63;
+/// Transmissions along one path, hops that do not count included: a fuse against loops, not a reach.
+inline constexpr std::uint8_t max_physical_hops = 63;
+inline constexpr std::uint8_t max_priority = 15;
 
 inline StationId broadcast() {
     return {{255, 255, 255, 255, 255, 255}};
@@ -29,86 +38,105 @@ inline bool station_id(StationId id) {
     return id != StationId{} && id != broadcast();
 }
 
-enum class Scope : std::uint8_t { Neighborhood = 0, LocalExchange = 1, Mesh = 2 };
-enum class Role : std::uint8_t { Radio = 0, Ethernet = 1, Usb = 2, BluetoothPeer = 3, BluetoothIntermediary = 4 };
+/// The kind of a link; a message names the kinds it may go out on.
+enum class Role : std::uint8_t { Radio = 0, Ethernet = 1, Usb = 2, Bluetooth = 3 };
+inline constexpr std::uint8_t role_count = 4;
 
-inline std::optional<std::uint8_t> link_cost(Role role) {
+/// A set of link kinds, one bit per `Role`.
+using Links = std::uint8_t;
+inline constexpr Links all_links = (1u << role_count) - 1;
+
+inline constexpr Links link(Role role) {
+    return static_cast<Links>(1u << static_cast<unsigned>(role));
+}
+
+/// What a message is for; it selects the links the message may use (`Mesh::Config::routes`).
+enum class Kind : std::uint8_t {
+    Neighborhood = 0, ///< To the neighbours: TTL 1, never over a cost-2 link; cost-0 links carry it within the device.
+    Flood = 1,        ///< To everyone within its TTL.
+    Root = 2,         ///< Toward the root: sent with a TTL of at least 2.
+};
+inline constexpr std::uint8_t kind_count = 4;
+inline constexpr std::uint8_t known_kinds = 3;
+
+inline bool known(Role role) {
+    return static_cast<unsigned>(role) < role_count;
+}
+
+/**
+ * @brief How far apart a link puts two stations, for the neighbourhood only: 0 for parts of one device (USB), 1 for
+ * stations close in the world (radio, Bluetooth), 2 for anywhere (Ethernet).
+ */
+inline std::uint8_t link_cost(Role role) {
     switch (role) {
+    case Role::Usb:
+        return 0;
     case Role::Radio:
-    case Role::BluetoothPeer:
+    case Role::Bluetooth:
         return 1;
     case Role::Ethernet:
         return 2;
-    case Role::Usb:
-    case Role::BluetoothIntermediary:
-        return 0;
     }
 
-    return std::nullopt;
+    return 2;
 }
 
 struct MessageId {
     StationId origin{};
-    std::uint64_t boot = 0;
+    std::uint16_t boot = 0;
     std::uint32_t sequence = 0;
     bool operator==(const MessageId&) const = default;
 };
 
-struct Path {
-    std::uint8_t cost = 0;
-    std::uint8_t positive = 0;
-    std::uint8_t physical = 0;
-};
-
+/// A mesh datagram; `payload` views bytes owned by the caller or by the decoded input.
 struct Packet {
-    std::uint32_t domain = 0;
+    std::uint8_t domain = 0;
     MessageId id{};
     StationId target = broadcast();
-    Scope scope = Scope::Neighborhood;
-    std::uint8_t cost_limit = 1;
-    std::uint8_t physical_limit = max_physical_hops;
-    Path path{};
-    std::uint16_t size = 0;
-    std::array<std::uint8_t, payload_bytes> data{};
+    /// Hops the message may still take, the one it is on included: 1 reaches the neighbours only.
+    std::uint8_t ttl = 1;
+    Kind kind = Kind::Neighborhood;
+    std::uint8_t physical = 0; ///< Transmissions so far, before the receiving link.
+    std::uint8_t priority = 0; ///< 0 is the most urgent.
+    std::span<const std::uint8_t> payload{};
 
-    std::span<const std::uint8_t> payload() const {
-        return std::span(data).first(size);
+    std::size_t encoded_size() const {
+        return header_bytes + (target == broadcast() ? 0 : target_bytes) + payload.size();
     }
 };
 
 inline bool valid(const Packet& p) {
-    if (!station_id(p.id.origin) || p.target == StationId{} || p.size > payload_bytes || p.physical_limit == 0 ||
-        p.physical_limit > max_physical_hops || p.path.physical > p.physical_limit ||
-        p.path.positive > p.path.physical || p.path.cost < p.path.positive || p.path.cost > 2u * p.path.positive ||
-        p.path.cost > p.cost_limit)
-        return false;
-
-    switch (p.scope) {
-    case Scope::Neighborhood:
-        return p.cost_limit == 1;
-    case Scope::LocalExchange:
-        return p.cost_limit == 2 && p.path.positive <= 1;
-    case Scope::Mesh:
-        return p.cost_limit <= max_cost;
-    }
-
-    return false;
+    return station_id(p.id.origin) && p.target != StationId{} && p.payload.size() <= payload_bytes &&
+           static_cast<unsigned>(p.kind) < known_kinds && p.ttl <= (p.kind == Kind::Neighborhood ? 1 : max_ttl) &&
+           p.physical <= max_physical_hops &&
+           p.priority <= max_priority;
 }
 
-/// The wire path is BEFORE the receiving link. Charge the locally agreed cost once.
-inline bool traverse(Packet& packet, std::uint8_t cost) {
-    if (cost > 2 || !valid(packet) || packet.path.physical == packet.physical_limit)
+/**
+ * @brief Charges the link a packet arrived on: its hop, and its transmission.
+ * @return False if the packet had no hop or transmission left for that link, unchanged.
+ */
+inline bool traverse(Packet& packet, Role role) {
+    if (!valid(packet) || !known(role) || packet.physical == max_physical_hops)
         return false;
 
-    const auto previous = packet.path;
-    packet.path.cost = static_cast<std::uint8_t>(packet.path.cost + cost);
-    packet.path.positive += cost != 0;
-    ++packet.path.physical;
-    if (valid(packet))
-        return true;
+    const auto cost = link_cost(role);
+    if (packet.kind == Kind::Neighborhood && cost == 2)
+        return false;
 
-    packet.path = previous;
-    return false;
+    const bool hop = packet.kind != Kind::Neighborhood || cost != 0;
+    if (hop && packet.ttl == 0)
+        return false;
+
+    packet.ttl = static_cast<std::uint8_t>(packet.ttl - hop);
+    ++packet.physical;
+    return true;
+}
+
+/// Whether a packet as received may still go out on a link of this kind.
+inline bool forwards(const Packet& packet, Role role) {
+    Packet next = packet;
+    return traverse(next, role);
 }
 
 namespace wire {
@@ -124,72 +152,96 @@ inline std::uint64_t get(std::span<const std::uint8_t> in, std::size_t offset, s
 
     return result;
 }
+
+/// Offset of the byte of kind (2 bits) and TTL (6 bits), followed by the hop count and the priority.
+inline constexpr std::size_t counters = 14;
+
+inline std::uint8_t pack(const Packet& p) {
+    return static_cast<std::uint8_t>(static_cast<unsigned>(p.kind) | unsigned{p.ttl} << 2);
+}
 } // namespace wire
 
+/// Writes the whole datagram into `out`; the bytes it takes, or none.
 inline std::optional<std::size_t> encode(const Packet& p, std::span<std::uint8_t> out) {
-    if (!valid(p) || out.size() < header_bytes + p.size)
+    const auto size = p.encoded_size();
+    if (!valid(p) || out.size() < size)
         return std::nullopt;
 
-    out[0] = 'D';
-    out[1] = 'M';
-    out[2] = protocol_version;
-    out[3] = 0;
-    wire::put(out, 4, p.domain, 4);
-    std::copy_n(p.id.origin.data(), 6, out.begin() + 8);
-    std::copy_n(p.target.data(), 6, out.begin() + 14);
-    wire::put(out, 20, p.id.boot, 8);
-    wire::put(out, 28, p.id.sequence, 4);
-    out[32] = static_cast<std::uint8_t>(p.scope);
-    out[33] = p.cost_limit;
-    out[34] = p.path.cost;
-    out[35] = p.path.positive;
-    out[36] = p.physical_limit;
-    out[37] = p.path.physical;
-    wire::put(out, 38, p.size, 2);
-    std::copy_n(p.data.begin(), p.size, out.begin() + header_bytes);
-    return header_bytes + p.size;
+    const bool unicast = p.target != broadcast();
+    out[0] = static_cast<std::uint8_t>(protocol_version | unsigned{unicast} << 4);
+    out[1] = p.domain;
+    std::copy_n(p.id.origin.data(), 6, out.begin() + 2);
+    wire::put(out, 8, p.id.boot, 2);
+    wire::put(out, 10, p.id.sequence, 4);
+    out[wire::counters] = wire::pack(p);
+    out[wire::counters + 1] = p.physical;
+    out[wire::counters + 2] = p.priority;
+    if (unicast)
+        std::copy_n(p.target.data(), 6, out.begin() + header_bytes);
+
+    std::copy(p.payload.begin(), p.payload.end(), out.begin() + static_cast<std::ptrdiff_t>(size - p.payload.size()));
+    return size;
 }
 
+/// Decodes a datagram; the payload views `in`.
 inline std::optional<Packet> decode(std::span<const std::uint8_t> in) {
-    if (in.size() < header_bytes || in.size() > datagram_bytes || in[0] != 'D' || in[1] != 'M' ||
-        in[2] != protocol_version || in[3] != 0)
+    if (in.size() < header_bytes || in.size() > datagram_bytes || (in[0] & 0x0f) != protocol_version ||
+        (in[0] & 0xe0) != 0)
         return std::nullopt;
 
     Packet p;
-    p.size = static_cast<std::uint16_t>(wire::get(in, 38, 2));
-    if (p.size > payload_bytes || in.size() != header_bytes + p.size)
+    const bool unicast = (in[0] >> 4) & 1;
+    const auto header = header_bytes + (unicast ? target_bytes : 0);
+    if (in.size() < header)
         return std::nullopt;
 
-    p.domain = static_cast<std::uint32_t>(wire::get(in, 4, 4));
-    std::copy_n(in.begin() + 8, 6, p.id.origin.data());
-    std::copy_n(in.begin() + 14, 6, p.target.data());
-    p.id.boot = wire::get(in, 20, 8);
-    p.id.sequence = static_cast<std::uint32_t>(wire::get(in, 28, 4));
-    p.scope = static_cast<Scope>(in[32]);
-    p.cost_limit = in[33];
-    p.path = {in[34], in[35], in[37]};
-    p.physical_limit = in[36];
-    std::copy(in.begin() + header_bytes, in.end(), p.data.begin());
+    p.domain = in[1];
+    std::copy_n(in.begin() + 2, 6, p.id.origin.data());
+    p.id.boot = static_cast<std::uint16_t>(wire::get(in, 8, 2));
+    p.id.sequence = static_cast<std::uint32_t>(wire::get(in, 10, 4));
+    const auto counters = in[wire::counters];
+    p.kind = static_cast<Kind>(counters & 3);
+    p.ttl = static_cast<std::uint8_t>(counters >> 2);
+    p.physical = in[wire::counters + 1];
+    p.priority = in[wire::counters + 2];
+    if (unicast) {
+        std::copy_n(in.begin() + header_bytes, 6, p.target.data());
+        if (p.target == broadcast())
+            return std::nullopt;
+    }
+
+    p.payload = in.subspan(header);
     if (!valid(p))
         return std::nullopt;
 
     return p;
 }
 
-/// FNV-1a of immutable wire fields. Accidental-conflict detection, NOT authentication.
-inline std::uint64_t fingerprint(const Packet& p) {
-    std::array<std::uint8_t, datagram_bytes> bytes{};
-    const auto size = encode(p, bytes);
-    if (!size)
-        return 0;
+/// FNV-1a of the fields no hop changes. Accidental-conflict detection, NOT authentication.
+inline std::uint32_t fingerprint(const Packet& p) {
+    std::uint32_t hash = 2166136261u;
+    const auto mix = [&](std::uint8_t byte) {
+        hash ^= byte;
+        hash *= 16777619u;
+    };
 
-    std::uint64_t hash = 14695981039346656037ull;
-    for (std::size_t i = 0; i < *size; ++i) {
-        if (i != 34 && i != 35 && i != 37) {
-            hash ^= bytes[i];
-            hash *= 1099511628211ull;
-        }
-    }
+    mix(static_cast<std::uint8_t>(p.kind));
+    mix(p.domain);
+    for (unsigned i = 0; i < 6; ++i)
+        mix(p.id.origin.data()[i]);
+
+    for (unsigned i = 0; i < 2; ++i)
+        mix(static_cast<std::uint8_t>(p.id.boot >> (8 * i)));
+
+    for (unsigned i = 0; i < 4; ++i)
+        mix(static_cast<std::uint8_t>(p.id.sequence >> (8 * i)));
+
+    mix(p.priority);
+    for (unsigned i = 0; i < 6; ++i)
+        mix(p.target.data()[i]);
+
+    for (const auto byte : p.payload)
+        mix(byte);
 
     return hash;
 }

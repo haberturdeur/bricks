@@ -63,16 +63,15 @@ extern "C" void app_main() {
     static Usb usb;
     static StreamLink link(usb, {.self = self, .boot = boot, .domain = 7, .console = true}, nonce);
     std::array<Link*, 1> links{&link};
-    static Mesh mesh({.self = self, .boot = boot, .domain = 7}, links);
+    static Mesh mesh({.self = self, .boot = static_cast<std::uint16_t>(boot), .domain = 7}, links);
     std::uint64_t next_log = 0;
     unsigned echoed = 0;
     while (true) {
         const auto now = now_ms();
         link.poll(now);
         mesh.poll(now, [&](const Received& received) {
-            if (received.kind == ReceiveKind::Data &&
-                mesh.send({.scope = Scope::LocalExchange, .target = received.id.origin}, received.payload) ==
-                    SendResult::Queued)
+            if (mesh.send({.kind = Kind::Flood, .ttl = 2, .target = received.id.origin}, received.payload) ==
+                SendResult::Queued)
                 ++echoed;
         });
         if (now >= next_log) {

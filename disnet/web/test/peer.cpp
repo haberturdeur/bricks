@@ -59,16 +59,18 @@ int main(int argc, char** argv) {
     const StationId self{{2, 0, 0, 0, 0, 2}};
     constexpr std::uint64_t boot = 0xfedcba9876543210ULL, nonce = 0xabcdef0123456789ULL;
     if (argc > 1 && std::string(argv[1]) == "--vectors") {
+        const std::array<std::uint8_t, 3> payload{0x7d, 0x7e, 0};
         Packet p;
         p.domain = 7;
-        p.id = {self, boot, 42};
-        p.size = 3;
-        p.data[0] = 0x7d;
-        p.data[1] = 0x7e;
+        p.id = {self, static_cast<std::uint16_t>(boot), 42};
+        p.kind = Kind::Root;
+        p.ttl = 10;
+        p.priority = 4;
+        p.payload = payload;
         std::array<std::uint8_t, datagram_bytes> wire{};
         hex(std::span(wire).first(*encode(p, wire)));
         const auto hello = stream::encode_hello(
-            {.nonce = nonce, .station = self, .boot = boot, .domain = 7, .role = Role::Usb, .cost = 0});
+            {.nonce = nonce, .station = self, .boot = boot, .domain = 7, .role = Role::Usb});
         hex(hello);
         std::array<std::uint8_t, stream::encoded_bytes> framed{};
         hex(std::span(framed).first(*stream::encode(stream::Kind::Hello, hello, framed)));
@@ -79,7 +81,7 @@ int main(int argc, char** argv) {
     Pipes io;
     StreamLink link(io, {.self = self, .boot = boot, .domain = 7, .role = role, .console = true}, [] { return nonce; });
     std::array<Link*, 1> links{&link};
-    Mesh mesh({.self = self, .boot = boot, .domain = 7}, links);
+    Mesh mesh({.self = self, .boot = static_cast<std::uint16_t>(boot), .domain = 7}, links);
     ConsoleWriter console;
     const std::array<std::uint8_t, 5> log{'l', 'o', 'g', '\n', '~'};
     console.write(log, 0);
@@ -89,10 +91,8 @@ int main(int argc, char** argv) {
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
         link.poll(now);
         mesh.poll(now, [&](const Received& r) {
-            if (r.kind == ReceiveKind::Data) {
-                mesh.send({.scope = Scope::LocalExchange, .target = r.id.origin}, r.payload);
-                console.write(log, now);
-            }
+            mesh.send({.kind = Kind::Flood, .ttl = 2, .target = r.id.origin}, r.payload);
+            console.write(log, now);
         });
         if (now > 10000)
             return 2;

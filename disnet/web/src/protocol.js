@@ -1,10 +1,17 @@
-/** Disnet v2/Profile-1 wire codec. No browser APIs or native object layouts. */
-export const Scope = Object.freeze({ Neighborhood: 0, LocalExchange: 1, Mesh: 2 });
-export const Role = Object.freeze({ Radio: 0, Ethernet: 1, Usb: 2, BluetoothPeer: 3, BluetoothIntermediary: 4 });
+/** Disnet v3/Profile-2 wire codec. No browser APIs or native object layouts. */
+export const PacketKind = Object.freeze({ Neighborhood: 0, Flood: 1, Root: 2 });
+export const Role = Object.freeze({ Radio: 0, Ethernet: 1, Usb: 2, Bluetooth: 3 });
 export const Kind = Object.freeze({ Hello: 1, Confirm: 2, Mesh: 3, Ping: 4, Pong: 5, Log: 6 });
 export const BROADCAST = "ffffffffffff";
-export const PAYLOAD_BYTES = 184;
-export const DATAGRAM_BYTES = 224;
+export const HEADER_BYTES = 17;
+export const PAYLOAD_BYTES = 1447;
+export const DATAGRAM_BYTES = HEADER_BYTES + 6 + PAYLOAD_BYTES;
+export const RECORD_BYTES = 1536;
+export const BODY_BYTES = RECORD_BYTES - 7;
+export const ENCODED_BYTES = 2 * RECORD_BYTES + 2;
+export const LOG_BYTES = 224;
+export const MAX_TTL = 63;
+export const MAX_PHYSICAL = 63;
 const U64_MAX = (1n << 64n) - 1n;
 
 export function integer(value, min, max, name = "integer") {
@@ -23,9 +30,10 @@ export function stationId(value, allowBroadcast = false) {
   }
   return id;
 }
+/** How far apart a link puts two stations, for the neighbourhood only: 0 one device, 1 close, 2 anywhere. */
 export function roleCost(role) {
-  integer(role, 0, 4, "link role");
-  return [1, 2, 0, 1, 0][role];
+  integer(role, 0, 3, "link role");
+  return [1, 2, 0, 1][role];
 }
 export function bytes(value, max = Infinity) {
   if (!(value instanceof Uint8Array)) throw new TypeError("Expected Uint8Array");
@@ -41,48 +49,52 @@ function getId(input, offset) {
 }
 export function validPacket(p) {
   try {
-    integer(p.domain, 0, 0xffffffff, "domain"); stationId(p.origin); stationId(p.target, true);
-    u64(p.boot); integer(p.sequence, 0, 0xffffffff, "sequence");
-    integer(p.scope, 0, 2, "scope"); integer(p.costLimit, 0, 32, "cost limit");
-    integer(p.cost, 0, p.costLimit, "path cost");
-    integer(p.physicalLimit, 1, 32, "physical limit"); integer(p.physical, 0, p.physicalLimit, "physical hops");
-    integer(p.positive, 0, p.physical, "positive hops"); bytes(p.payload, PAYLOAD_BYTES);
-    return p.positive <= p.cost && p.cost <= 2 * p.positive &&
-      (p.scope !== Scope.Neighborhood || p.costLimit === 1) &&
-      (p.scope !== Scope.LocalExchange || (p.costLimit === 2 && p.positive <= 1));
+    integer(p.domain, 0, 255, "domain"); stationId(p.origin); stationId(p.target, true);
+    integer(p.boot, 0, 0xffff, "boot"); integer(p.sequence, 0, 0xffffffff, "sequence");
+    integer(p.kind, 0, 2, "kind"); integer(p.ttl, 0, p.kind === PacketKind.Neighborhood ? 1 : MAX_TTL, "TTL");
+    integer(p.physical, 0, MAX_PHYSICAL, "physical hops"); integer(p.priority, 0, 15, "priority");
+    bytes(p.payload, PAYLOAD_BYTES);
+    return true;
   } catch { return false; }
 }
 export function encodePacket(packet) {
   if (!validPacket(packet)) throw new RangeError("Invalid mesh packet");
-  const p = packet, out = new Uint8Array(40 + p.payload.length), d = view(out);
-  out.set([0x44, 0x4d, 2, 0]); d.setUint32(4, p.domain, true);
-  putId(out, 8, p.origin); putId(out, 14, p.target); d.setBigUint64(20, p.boot, true);
-  d.setUint32(28, p.sequence, true);
-  out.set([p.scope, p.costLimit, p.cost, p.positive, p.physicalLimit, p.physical], 32);
-  d.setUint16(38, p.payload.length, true); out.set(p.payload, 40);
+  const p = packet, unicast = p.target !== BROADCAST, header = HEADER_BYTES + (unicast ? 6 : 0);
+  const out = new Uint8Array(header + p.payload.length), d = view(out);
+  out[0] = 3 | (unicast ? 0x10 : 0); out[1] = p.domain; putId(out, 2, p.origin);
+  d.setUint16(8, p.boot, true); d.setUint32(10, p.sequence, true);
+  out[14] = p.kind | (p.ttl << 2); out[15] = p.physical; out[16] = p.priority;
+  if (unicast) putId(out, HEADER_BYTES, p.target);
+  out.set(p.payload, header);
   return out;
 }
 export function decodePacket(input) {
   bytes(input);
-  if (input.length < 40 || input.length > DATAGRAM_BYTES || input[0] !== 0x44 || input[1] !== 0x4d || input[2] !== 2 || input[3] !== 0) return null;
+  if (input.length < HEADER_BYTES || input.length > DATAGRAM_BYTES || (input[0] & 0x0f) !== 3 || (input[0] & 0xe0)) return null;
+  const unicast = (input[0] & 0x10) !== 0, header = HEADER_BYTES + (unicast ? 6 : 0);
+  if (input.length < header) return null;
   const d = view(input);
-  if (d.getUint16(38, true) !== input.length - 40) return null;
   const p = {
-    domain: d.getUint32(4, true), origin: getId(input, 8), target: getId(input, 14),
-    boot: d.getBigUint64(20, true), sequence: d.getUint32(28, true), scope: input[32],
-    costLimit: input[33], cost: input[34], positive: input[35], physicalLimit: input[36], physical: input[37],
-    payload: input.slice(40),
+    domain: input[1], origin: getId(input, 2), boot: d.getUint16(8, true), sequence: d.getUint32(10, true),
+    kind: input[14] & 3, ttl: input[14] >> 2, physical: input[15], priority: input[16],
+    target: unicast ? getId(input, HEADER_BYTES) : BROADCAST, payload: input.slice(header),
   };
+  if (unicast && p.target === BROADCAST) return null;
   return validPacket(p) ? p : null;
 }
+/** Charges the link a packet arrived on: a hop, except a neighbourhood message's cost-0 links; none over cost 2. */
 export function traverse(packet, role) {
   const cost = roleCost(role);
-  const next = { ...packet, cost: packet.cost + cost, positive: packet.positive + (cost !== 0 ? 1 : 0), physical: packet.physical + 1 };
+  if (packet.physical >= MAX_PHYSICAL) return null;
+  if (packet.kind === PacketKind.Neighborhood && cost === 2) return null;
+  const hop = packet.kind !== PacketKind.Neighborhood || cost !== 0;
+  if (hop && packet.ttl === 0) return null;
+  const next = { ...packet, ttl: packet.ttl - (hop ? 1 : 0), physical: packet.physical + 1 };
   return validPacket(next) ? next : null;
 }
-/** Exact immutable bytes for duplicate/conflict detection; path metadata is excluded. */
+/** Exact immutable bytes for duplicate/conflict detection; TTL and hop count are excluded. */
 export function immutablePacket(packet) {
-  return encodePacket({ ...packet, cost: 0, positive: 0, physical: 0 });
+  return encodePacket({ ...packet, ttl: 0, physical: 0 });
 }
 export function equalBytes(a, b) { return a.length === b.length && a.every((byte, i) => byte === b[i]); }
 
@@ -95,11 +107,11 @@ export function crc32c(input) {
   return (crc ^ 0xffffffff) >>> 0;
 }
 export function encodeRecord(kind, body) {
-  integer(kind, 0, 255, "record kind"); bytes(body, 249);
+  integer(kind, 0, 255, "record kind"); bytes(body, BODY_BYTES);
   const raw = new Uint8Array(body.length + 7), d = view(raw);
   d.setUint16(0, body.length + 1, true); raw[2] = kind; raw.set(body, 3);
   d.setUint32(raw.length - 4, crc32c(raw.subarray(0, raw.length - 4)), true);
-  const out = new Uint8Array(514); let size = 0;
+  const out = new Uint8Array(ENCODED_BYTES); let size = 0;
   out[size++] = 0x7e;
   for (let b of raw) {
     if (b === 0x7d || b === 0x7e) { out[size++] = 0x7d; b ^= 0x20; }
@@ -109,14 +121,14 @@ export function encodeRecord(kind, body) {
   return out.slice(0, size);
 }
 export class RecordDecoder {
-  #buffer = new Uint8Array(256); #raw = new Uint8Array(514); #rawSize = 0;
+  #buffer = new Uint8Array(RECORD_BYTES); #raw = new Uint8Array(ENCODED_BYTES); #rawSize = 0;
   #size = 0; #started = false; #escape = false; #bad = false;
   rejected = 0;
   reset() { this.#size = this.#rawSize = 0; this.#started = this.#escape = this.#bad = false; }
   /** Optional unframed callback exposes boot/panic text, not authenticated session logs. */
   feed(input, receive, unframed = () => {}) {
     bytes(input);
-    const plain = new Uint8Array(224); let plainSize = 0;
+    const plain = new Uint8Array(LOG_BYTES); let plainSize = 0;
     const flush = () => { if (plainSize) { const data = plain.slice(0, plainSize); plainSize = 0; unframed(data); } };
     const rawByte = byte => { plain[plainSize++] = byte; if (plainSize === plain.length) flush(); };
     const reject = () => {
@@ -146,11 +158,11 @@ export class RecordDecoder {
         if (byte !== 0x5d && byte !== 0x5e) { reject(); continue; }
         byte ^= 0x20; this.#escape = false;
       } else if (byte === 0x7d) { this.#escape = true; continue; }
-      if (this.#size === 256) { reject(); continue; }
+      if (this.#size === RECORD_BYTES) { reject(); continue; }
       this.#buffer[this.#size++] = byte;
       if (this.#size === 2) {
         const length = view(this.#buffer).getUint16(0, true);
-        if (length < 1 || length > 250) reject();
+        if (length < 1 || length > BODY_BYTES + 1) reject();
       }
     }
     flush();
@@ -160,8 +172,8 @@ export function encodeHello(h) {
   stationId(h.station); u64(h.nonce); u64(h.boot); integer(h.domain, 0, 0xffffffff);
   const out = new Uint8Array(33), d = view(out);
   d.setBigUint64(0, h.nonce, true); putId(out, 8, h.station); d.setBigUint64(14, h.boot, true);
-  d.setUint32(22, h.domain, true); out[26] = 2; d.setUint16(27, 1, true);
-  out[29] = h.role; out[30] = roleCost(h.role); d.setUint16(31, DATAGRAM_BYTES, true);
+  d.setUint32(22, h.domain, true); out[26] = 3; d.setUint16(27, 2, true);
+  out[29] = h.role; out[30] = 0; d.setUint16(31, DATAGRAM_BYTES, true);
   return out;
 }
 export function decodeHello(input) {
@@ -169,10 +181,10 @@ export function decodeHello(input) {
   const d = view(input);
   return { nonce: d.getBigUint64(0, true), station: getId(input, 8), boot: d.getBigUint64(14, true),
     domain: d.getUint32(22, true), version: input[26], profile: d.getUint16(27, true),
-    role: input[29], cost: input[30], limit: d.getUint16(31, true) };
+    role: input[29], reserved: input[30], limit: d.getUint16(31, true) };
 }
 export function nonceBody(sender, receiver, extra = new Uint8Array()) {
-  u64(sender); u64(receiver); bytes(extra, 224);
+  u64(sender); u64(receiver); bytes(extra, DATAGRAM_BYTES);
   const out = new Uint8Array(16 + extra.length), d = view(out);
   d.setBigUint64(0, sender, true); d.setBigUint64(8, receiver, true); out.set(extra, 16); return out;
 }

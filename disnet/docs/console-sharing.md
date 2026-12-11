@@ -46,7 +46,7 @@ sender session nonce:u64 | receiver session nonce:u64 | diagnostic bytes:1..224
 ```
 
 It uses the same escaping, length and CRC32C as other records. It is local to the
-attachment, never routed or interpreted as application data/neighborhood evidence.
+attachment, never routed or interpreted as application data.
 The additive kind does not change mesh version 2/Profile-1. Older receivers ignore
 unknown kinds, so log display requires the updated browser client; no capability
 negotiation or delivery guarantee is implied. Log emission is currently a C++
@@ -146,7 +146,7 @@ v6.1 (210064-byte application at this inspection).
 
 The fixture was installed in the factory application partition of an ESP32-C3. The Node browser
 client connected through the Python serial bridge and real native USB peripheral.
-All 100 echoed 184-byte payloads matched; received USB hop cost was zero. There
+All 100 echoed 184-byte payloads matched (wire version 2, before the 1,447-byte limit; not rerun since). There
 were 58 framed ESP log records. Median round-trip time was 100.12 ms and maximum
 100.35 ms, including the bridge's 100 ms read batching; these are not raw USB
 latency measurements. Malformed input recovered, heartbeat liveness continued,

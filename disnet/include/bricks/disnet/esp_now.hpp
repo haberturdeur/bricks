@@ -4,6 +4,9 @@
 #include "bricks/disnet/mac_address.hpp"
 
 #include <cstring>
+#include <functional>
+#include <optional>
+#include <span>
 #include <mutex>
 
 #include "esp_log.h"
@@ -16,6 +19,11 @@ class EspNow {
 public:
     using Address = bricks::disnet::MacAddress;
     static constexpr std::size_t max_payload_size = ESP_NOW_MAX_DATA_LEN_V2 - (2 * 6) - sizeof(std::uint32_t);
+    /// A raw frame is the whole ESP-NOW payload, without this transport's header.
+    static constexpr std::size_t max_raw_bytes = ESP_NOW_MAX_DATA_LEN_V2;
+    /// Told each raw frame: its last hop (ESP-NOW's source MAC), the bytes and the signal strength.
+    using RawCallback =
+        std::function<void(Address source, std::span<const std::uint8_t> frame, std::optional<std::int8_t> rssi)>;
 
     static EspNow& singleton() {
         static EspNow s_instance;
@@ -55,6 +63,21 @@ public:
         }
     }
 
+    /** @brief Broadcasts a raw frame; false if ESP-NOW refused it. */
+    bool broadcast_raw(std::span<const std::uint8_t> frame) {
+        const int err = esp_now_send(s_broadcast_address, frame.data(), static_cast<int>(frame.size()));
+        if (err != 0)
+            ESP_LOGW("EspNow", "esp_now_send failed: %d", err);
+
+        return err == 0;
+    }
+
+    /** @brief Receives raw frames instead of framed packets; an empty callback goes back to framed ones. */
+    void register_raw_callback(RawCallback callback) {
+        std::lock_guard lock(m_mutex);
+        m_raw_callback = std::move(callback);
+    }
+
     void register_callback(TransportReceiveCallback<Address> callback) {
         std::lock_guard lock(m_mutex);
         m_callback = std::move(callback);
@@ -63,9 +86,21 @@ public:
     // Called by the ESP-NOW receive trampoline; may also be invoked directly in tests.
     void handle_receive(const esp_now_recv_info_t* info, const std::uint8_t* data, int len) {
         TransportReceiveCallback<Address> cb;
+        RawCallback raw;
         {
             std::lock_guard lock(m_mutex);
             cb = m_callback;
+            raw = m_raw_callback;
+        }
+
+        if (raw) {
+            if (info == nullptr || info->src_addr == nullptr || data == nullptr || len <= 0)
+                return;
+
+            raw(_decode_address(info->src_addr), std::span<const std::uint8_t>(data, static_cast<std::size_t>(len)),
+                info->rx_ctrl != nullptr ? std::optional<std::int8_t>(static_cast<std::int8_t>(info->rx_ctrl->rssi))
+                                         : std::nullopt);
+            return;
         }
 
         if (!cb || data == nullptr || len < static_cast<int>(s_header_size))
@@ -100,6 +135,7 @@ private:
     static constexpr std::size_t s_header_size = 2 * s_address_size + sizeof(std::uint32_t);
 
     TransportReceiveCallback<Address> m_callback;
+    RawCallback m_raw_callback;
     mutable std::mutex m_mutex;
 
     static constexpr std::size_t _encoded_packet_size(std::size_t payload_size) {

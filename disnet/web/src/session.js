@@ -1,5 +1,5 @@
 import {
-  Kind, Role, DATAGRAM_BYTES, stationId, roleCost, integer, u64, bytes,
+  Kind, Role, DATAGRAM_BYTES, HEADER_BYTES, LOG_BYTES, stationId, roleCost, integer, u64, bytes,
   encodeHello, decodeHello, encodeRecord, RecordDecoder, nonceBody, nonceMatches, counterBytes, readCounter,
 } from "./protocol.js";
 
@@ -13,7 +13,7 @@ export class Session {
   stats = { stale: 0, unknown: 0, overflow: 0, incompatible: 0, timeout: 0, logOverflow: 0 };
 
   constructor({ self, boot, domain, role, nonce }, now = 0) {
-    stationId(self); u64(boot); u64(nonce); integer(domain, 0, 0xffffffff); roleCost(role);
+    stationId(self); u64(boot); u64(nonce); integer(domain, 0, 255); roleCost(role);
     if (role === Role.Radio) throw new RangeError("A stream cannot have the radio role");
     if (!Number.isFinite(now) || now < 0) throw new RangeError("Invalid clock");
     this.#config = { self: self.toLowerCase(), boot, domain, role };
@@ -47,8 +47,8 @@ export class Session {
       const h = decodeHello(body), c = this.#config;
       let validId = false;
       try { validId = !!h && stationId(h.station) !== c.self; } catch { /* Invalid remote ID. */ }
-      if (!h || !validId || h.domain !== c.domain || h.version !== 2 || h.profile !== 1 ||
-          h.role !== c.role || h.cost !== roleCost(c.role) || h.limit < DATAGRAM_BYTES ||
+      if (!h || !validId || h.domain !== c.domain || h.version !== 3 || h.profile !== 2 ||
+          h.role !== c.role || h.reserved !== 0 || h.limit < DATAGRAM_BYTES ||
           (this.#peer && (h.station !== this.#peer.station || h.boot !== this.#peer.boot || h.nonce !== this.#peer.nonce))) {
         this.stats.incompatible++; this.close("incompatible peer"); return;
       }
@@ -62,7 +62,7 @@ export class Session {
     }
     if (!this.ready) { this.stats.stale++; return; }
     if (kind === Kind.Log) {
-      if (body.length < 17 || body.length > 240) { this.stats.stale++; return; }
+      if (body.length < 17 || body.length > 16 + LOG_BYTES) { this.stats.stale++; return; }
       // Diagnostics must not substitute for the peer's heartbeat.
       this.#log(body.slice(16), true); return;
     }
@@ -73,7 +73,7 @@ export class Session {
       else if (probe !== this.#probe) { this.stats.stale++; return; }
       this.#lastRx = this.#now; return;
     }
-    if (body.length < 56 || body.length > 240) { this.stats.stale++; return; }
+    if (body.length < 16 + HEADER_BYTES || body.length > 16 + DATAGRAM_BYTES) { this.stats.stale++; return; }
     this.#lastRx = this.#now;
     if (this.#received.length === 4) { this.stats.overflow++; return; }
     this.#received.push({ bytes: body.slice(16), receivedAt: this.#now, previousHop: this.#peer.station, peerBoot: this.#peer.boot });

@@ -84,9 +84,9 @@ function bluetoothDevice() {
 test('BLE fragments writes, buffers early notifications, preserves DataView offsets, and disconnects', async () => {
   const mock = bluetoothDevice();
   mock.notify.startNotifications = async () => { mock.send(new DataView(Uint8Array.of(99, 1, 2).buffer, 1, 2)); };
-  const transport = await openBluetooth(mock.device, { role: Role.BluetoothIntermediary });
+  const transport = await openBluetooth(mock.device, { role: Role.Bluetooth });
   const received = []; transport.start(x => received.push(x), () => {});
-  assert.deepEqual(received, [Uint8Array.of(1, 2)]); assert.equal(transport.role, Role.BluetoothIntermediary);
+  assert.deepEqual(received, [Uint8Array.of(1, 2)]); assert.equal(transport.role, Role.Bluetooth);
   await transport.write(Uint8Array.from({ length: 51 }, (_, i) => i));
   assert.deepEqual(mock.chunks.map(x => x.length), [20, 20, 11]);
   mock.device.dispatchEvent(new Event('gattserverdisconnected')); await transport.close();
@@ -95,6 +95,6 @@ test('BLE fragments writes, buffers early notifications, preserves DataView offs
 test('BLE setup errors and early notification overflow disconnect', async () => {
   const mock = bluetoothDevice(); mock.notify.startNotifications = async () => { throw new Error('GATT error'); };
   await assert.rejects(openBluetooth(mock.device), /GATT error/); assert.equal(mock.device.gatt.connected, false);
-  const overflow = bluetoothDevice(); overflow.notify.startNotifications = async () => { overflow.send(new DataView(new ArrayBuffer(4097))); };
+  const overflow = bluetoothDevice(); overflow.notify.startNotifications = async () => { overflow.send(new DataView(new ArrayBuffer(8193))); };
   await assert.rejects(openBluetooth(overflow.device), /disconnected/); assert.equal(overflow.device.gatt.connected, false);
 });
