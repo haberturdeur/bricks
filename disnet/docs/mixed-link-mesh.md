@@ -254,5 +254,15 @@ Host tests, run with `cmake -S disnet/test -B <dir>`, build, `ctest`:
 - `disnet/web` `npm test`: the JavaScript codec against C++ golden bytes and a
   C++ `StreamLink`/`Mesh` peer exchanging largest payloads on each stream role.
 
+Tet's flag-race measurements on Schwi's ns-3 ESP-NOW radio compared Flood with
+the mesh in the same scenarios (Tet `mesh` branch, 2026-12-11): with 100 devices in
+one collision domain (seed 1), air use 55.9 % against 55.0 % and every value
+delivered in both; on a 50-device grid 11 hops across with Tet's adaptive TTL,
+every claim acknowledged in both, at 127 against 128 frames per device a minute
+(123 against 118 ms on air); with a fixed TTL 3 on the grid, 142 against 143
+frames, 136 against 130 ms on air, 23 against 24 of 49 claims acknowledged. Before
+the mesh counted only a message's first copy, passing on later copies with more
+hops left cost 380 frames a minute in the fixed-TTL case.
+
 Not yet measured on boards: 1,470-byte raw ESP-NOW frames and rssi, heap with a
 loaded game, receive-queue overflow during long ticks.
