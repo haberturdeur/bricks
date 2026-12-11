@@ -25,3 +25,8 @@ transactional multi-record writes or an application integrity protocol.
 writes and vector bounds with a fake session. Configure `mfrc522/test` with CMake
 and run CTest. [`test_apps`](../test_apps/README.md) is an ESP-IDF compile smoke
 check, not evidence that a physical reader/card exchange succeeded.
+
+The embedded component requires `esp_rom` for software-SPI delays and selects
+`esp_driver_gpio` explicitly on ESP-IDF 6 and later, where the legacy `driver`
+component no longer provides GPIO headers transitively. Earlier IDF versions
+keep their original `driver` dependency; that compatibility path is unchanged.
