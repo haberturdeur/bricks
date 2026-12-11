@@ -3,6 +3,11 @@ dependencies:
   idf:
     version: ">=5.4.0"
 
+  # Fetched from git, ESP-IDF 6.1's component manager takes these from the same commit.
+  haberturdeur/exceptions:
+    path: ../exceptions
+    require: public
+
   utility:
     path: ../utility
     require: public

@@ -16,10 +16,14 @@ double creation; basic-loop destruction deletes its own IDF loop. Do not infer
 managed handler cleanup or default-loop deletion merely from wrapper lifetime.
 
 [`concepts.hpp`](../include/bricks/events/concepts.hpp) separately defines portable
-contracts for named events and sources/receivers: `on` or `registerHandler`
-registers a callback, while `send` receives an event. TET uses these contracts
-without needing the ESP-IDF loop implementation. [`idf.hpp`](../include/bricks/events/idf.hpp)
-contains IDF event definitions/adapters.
+contracts, without the ESP-IDF loop: `NamedEvent` (an event type with
+`static constexpr std::string_view name`, read by `event_name<E>()`),
+`HandlesEvent`/`GeneratesEvents` (a source on which `on<E>(handler)` or
+`registerHandler<E>(handler)` registers a callback, for each type of an `Events`
+type list) and `SendsEvent`/`AcceptsEvents` (a receiver whose `send(event)` takes
+each type). So code can require of a type that it generates given events, whatever
+produces them. [`idf.hpp`](../include/bricks/events/idf.hpp) contains IDF
+event definitions/adapters.
 
 Compile-time membership moves base/ID selection out of callers. Shared type-list
 use is recorded by `39fb641`. Keeping callable storage in the managed wrapper
@@ -28,6 +32,6 @@ wrapper APIs is recorded. The pointer adapter itself notes a portability caveat
 about converting function pointers through `void*`.
 
 [`examples/basic/main/main.cpp`](../examples/basic/main/main.cpp) demonstrates
-usage. No dedicated event-loop host test suite exists; portable concepts are also
-exercised by TET's host integration. Building the IDF example is the direct
+usage. No dedicated event-loop host test suite exists; nor has `concepts.hpp`
+tests of its own. Building the IDF example is the direct
 integration check, and is distinct from running it on hardware.

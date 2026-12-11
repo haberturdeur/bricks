@@ -1,7 +1,7 @@
 #pragma once
 
 #include "esp_event_base.h"
-#include "exceptions.hpp"
+#include "bricks/exceptions.hpp"
 #include "bricks/utility/typelist.hpp"
 
 #include <esp_event.h>
