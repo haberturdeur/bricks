@@ -45,13 +45,25 @@ struct ObjectiveReached {
     std::size_t objective = 0;
 };
 
+/** What a movement is doing, and what its handle asks of it. */
+struct MovementStatus {
+    std::size_t objective = 0; ///< Where it is, or walks to.
+    bool travelling = false;
+    bool paused = false;
+    bool stopped = false;
+};
+
 /** Explicit cancellation; destroying the handle does not stop movement. */
 class MovementHandle {
 public:
-    explicit MovementHandle(std::shared_ptr<bool> stopped) : m_stopped(std::move(stopped)) {}
-    void stop() const { *m_stopped = true; }
+    explicit MovementHandle(std::shared_ptr<MovementStatus> status) : m_status(std::move(status)) {}
+    void stop() const { m_status->stopped = true; }
+    /** Stands still, so that someone else may move the device; `resume` goes on from where it is then. */
+    void pause() const { m_status->paused = true; }
+    void resume() const { m_status->paused = false; }
+    const MovementStatus& status() const { return *m_status; }
 private:
-    std::shared_ptr<bool> m_stopped;
+    std::shared_ptr<MovementStatus> m_status;
 };
 
 namespace detail {
@@ -78,11 +90,13 @@ struct ObjectiveWalker : std::enable_shared_from_this<ObjectiveWalker> {
     DeviceHandle device;
     Simulation::TimePoint end;
     std::mt19937_64 random;
-    std::shared_ptr<bool> stopped;
-    std::size_t objective = 0;
+    std::shared_ptr<MovementStatus> status;
+    std::size_t& objective = status->objective;
+    bool& travelling = status->travelling;
     double dwell = 0.0;
     double speed = 0.0;
-    bool travelling = false;
+
+    explicit ObjectiveWalker(std::shared_ptr<MovementStatus> shared) : status(std::move(shared)) {}
 
     // Use explicit conversion instead of implementation-dependent standard distributions.
     double unit() { return static_cast<double>(random() >> 11) * 0x1.0p-53; }
@@ -95,7 +109,7 @@ struct ObjectiveWalker : std::enable_shared_from_this<ObjectiveWalker> {
     }
 
     void schedule(Simulation& sim) {
-        if (*stopped || sim.now() >= end)
+        if (status->stopped || sim.now() >= end)
             return;
         const auto delay = std::min(model.update_interval, end - sim.now());
         sim.after(delay, [self = shared_from_this(), delay](Simulation& current) {
@@ -104,8 +118,12 @@ struct ObjectiveWalker : std::enable_shared_from_this<ObjectiveWalker> {
     }
 
     void tick(Simulation& sim, double seconds) {
-        if (*stopped)
+        if (status->stopped)
             return;
+        if (status->paused) {
+            schedule(sim);
+            return;
+        }
         if (!travelling) {
             if (dwell >= seconds) {
                 dwell -= seconds;
@@ -178,17 +196,16 @@ inline MovementHandle start_objective_movement(Simulation& sim, DeviceHandle dev
             if (!std::isfinite(std::hypot(other.position.x - objective.position.x, other.position.y - objective.position.y)))
                 throw std::invalid_argument("objective distance overflow");
     }
-    auto walker = std::make_shared<detail::ObjectiveWalker>();
+    auto walker = std::make_shared<detail::ObjectiveWalker>(std::make_shared<MovementStatus>());
     walker->model = std::move(model);
     walker->device = device;
     walker->end = sim.now() + duration;
     walker->random = sim.make_random_engine();
-    walker->stopped = std::make_shared<bool>(false);
     walker->objective = walker->model.initial_objective;
     sim.set_position(device, walker->model.objectives[walker->objective].position);
     walker->arrive(sim);
     walker->schedule(sim);
-    return MovementHandle{walker->stopped};
+    return MovementHandle{walker->status};
 }
 
 } // namespace bricks::schwi

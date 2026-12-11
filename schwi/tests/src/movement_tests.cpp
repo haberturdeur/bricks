@@ -171,7 +171,26 @@ void invalid_strategy_output() {
     }
 }
 
+void pause_and_resume() {
+    Simulation sim;
+    auto player = sim.add_device(sim.add_device_class([] { return 0; }));
+    const auto movement = start_objective_movement(sim, player, route(), 30s);
+    assert(movement.status().objective == 0 && !movement.status().travelling);
+    sim.run_until(Simulation::TimePoint{3s});
+    assert(movement.status().objective == 1 && movement.status().travelling);
+    movement.pause();
+    sim.run_until(Simulation::TimePoint{5s});
+    assert(std::abs(sim.position(player).x - 4) < 1e-9);
+    sim.set_position(player, {10, 6});
+    movement.resume();
+    sim.run_until(Simulation::TimePoint{6s});
+    assert(std::abs(sim.position(player).y - 4) < 1e-9);
+    sim.run();
+    assert(sim.position(player).y == 0 && !movement.status().travelling);
+}
+
 int main() {
+    pause_and_resume();
     state_dependent_strategy();
     invalid_strategy_output();
     radio_during_travel();

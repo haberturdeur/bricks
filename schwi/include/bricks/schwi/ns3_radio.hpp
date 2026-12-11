@@ -3,6 +3,8 @@
 #include "core.hpp"
 #include "esp_now.hpp"
 
+#include <optional>
+
 namespace bricks::schwi {
 
 enum class Ns3RadioMode { EspNow, PhyOnly };
@@ -23,6 +25,13 @@ struct Ns3RadioConfig {
     // PhyOnly only: synthetic action body overhead beyond MAC header/FCS.
     std::uint32_t frame_overhead_bytes = 15;
     std::uint64_t rng_run = 1;
+    // Path loss: empty is Friis free space. Otherwise log-distance with this exponent,
+    // from the free-space loss at 1 m on the channel; 2 is free space, larger values
+    // stand for walls, bodies and small antennas.
+    std::optional<double> path_loss_exponent{};
+    // Nakagami fading after the path loss, with this m (1 is Rayleigh); empty is none.
+    // Fading turns a sharp reach into a margin where frames arrive only sometimes.
+    std::optional<double> fading_m{};
 };
 
 /** Link bricks::schwi_ns3 and assign this factory to Config::radio_backend_factory.

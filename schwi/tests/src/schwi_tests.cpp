@@ -4,8 +4,10 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
+#include <random>
 #include <sstream>
 #include <string>
 #include <stdexcept>
@@ -505,6 +507,114 @@ void test_testing_helpers_can_dump_log_and_trace() {
     assert(trace_text.find("parent=1") != std::string::npos);
 }
 
+/// Two devices, one press and its broadcast, recorded as `record` says; the values the receiver got.
+std::vector<int> run_recorded(bricks::schwi::Config::Record record, const std::filesystem::path& file,
+                              std::vector<bricks::schwi::LogEntry>* log = nullptr,
+                              std::vector<bricks::schwi::TraceEntry>* trace = nullptr) {
+    bricks::schwi::Simulation sim({
+        .radio =
+            {
+                .rssi_from_distance = [](double distance) { return -30.0 - distance; },
+                .reachability_threshold = -40.0,
+            },
+        .record = record,
+        .record_file = file,
+    });
+
+    const auto type = sim.add_device_class(
+        [] { return NodeState{}; },
+        bricks::schwi::on<ButtonPress>([](bricks::schwi::Context& ctx, NodeState&, const ButtonPress& event) {
+            ctx.broadcast(std::vector<std::byte>{static_cast<std::byte>(event.button)});
+        }),
+        bricks::schwi::on<bricks::schwi::PacketReceived>(
+            [](bricks::schwi::Context&, NodeState& self, const bricks::schwi::PacketReceived& event) {
+                self.received_values.push_back(static_cast<int>(event.payload.at(0)));
+            }));
+
+    const auto sender = sim.add_device(type);
+    const auto receiver = sim.add_device(type);
+    sim.set_position(sender, {0.0, 0.0});
+    sim.set_position(receiver, {5.25, 0.1});
+    sim.at(10ms, sender, ButtonPress{.button = 3});
+    sim.at(20ms, [&sim, receiver] { sim.set_position(receiver, {1.0 / 3.0, -2.5}); });
+    sim.run();
+
+    if (log)
+        *log = sim.log();
+
+    if (trace)
+        *trace = sim.trace();
+
+    return sim.state(receiver).received_values;
+}
+
+void test_record_off_keeps_log_and_trace_empty_and_delivers() {
+    std::vector<bricks::schwi::LogEntry> log;
+    std::vector<bricks::schwi::TraceEntry> trace;
+    const auto received = run_recorded(bricks::schwi::Config::Record::Off, {}, &log, &trace);
+
+    assert((received == std::vector<int>{3}));
+    assert(log.empty());
+    assert(trace.empty());
+}
+
+void test_record_ram_keeps_log_and_trace_in_memory() {
+    std::vector<bricks::schwi::LogEntry> log;
+    std::vector<bricks::schwi::TraceEntry> trace;
+    const auto received = run_recorded(bricks::schwi::Config::Record::Ram, {}, &log, &trace);
+
+    assert((received == std::vector<int>{3}));
+    assert(!log.empty());
+    assert(!trace.empty());
+}
+
+void test_record_file_streams_what_ram_keeps_and_reads_it_back() {
+    std::vector<bricks::schwi::LogEntry> ram_log, file_log;
+    std::vector<bricks::schwi::TraceEntry> ram_trace, file_trace;
+    const auto file = std::filesystem::temp_directory_path() /
+                      ("schwi-record-test-" + std::to_string(std::random_device{}()) + ".txt");
+    run_recorded(bricks::schwi::Config::Record::Ram, {}, &ram_log, &ram_trace);
+    // The file is complete once the simulation is gone.
+    const auto received = run_recorded(bricks::schwi::Config::Record::File, file, &file_log, &file_trace);
+
+    assert((received == std::vector<int>{3}));
+    assert(file_log.empty() && file_trace.empty());
+
+    const auto records = bricks::schwi::read_records(file);
+    std::filesystem::remove(file);
+    assert(records.log.size() == ram_log.size());
+    assert(records.trace.size() == ram_trace.size());
+
+    for (std::size_t i = 0; i < ram_log.size(); ++i) {
+        const auto& a = ram_log[i];
+        const auto& b = records.log[i];
+        assert(a.kind == b.kind && a.time == b.time && a.source == b.source && a.target == b.target &&
+               a.peer == b.peer && a.rssi == b.rssi && a.payload_size == b.payload_size &&
+               a.caused_by_event_id == b.caused_by_event_id && a.position.has_value() == b.position.has_value());
+
+        if (a.position)
+            assert(a.position->x == b.position->x && a.position->y == b.position->y);
+    }
+
+    for (std::size_t i = 0; i < ram_trace.size(); ++i) {
+        const auto& a = ram_trace[i];
+        const auto& b = records.trace[i];
+        assert(a.id == b.id && a.parent_id == b.parent_id && a.time == b.time && a.kind == b.kind &&
+               a.target == b.target && a.event_type_name == b.event_type_name);
+    }
+
+    // A file that can't be opened is refused at construction.
+    bool refused = false;
+
+    try {
+        run_recorded(bricks::schwi::Config::Record::File, "/nonexistent-dir/records.txt");
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+
+    assert(refused);
+}
+
 } // namespace
 
 int main() {
@@ -520,4 +630,7 @@ int main() {
     test_broadcast_delivery_obeys_configured_radio_delay();
     test_default_radio_delay_is_nonzero_and_defers_delivery();
     test_testing_helpers_can_dump_log_and_trace();
+    test_record_off_keeps_log_and_trace_empty_and_delivers();
+    test_record_ram_keeps_log_and_trace_in_memory();
+    test_record_file_streams_what_ram_keeps_and_reads_it_back();
 }

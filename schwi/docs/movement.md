@@ -4,7 +4,8 @@ Simulated players can dwell at objectives, choose destinations by weight and
 travel at sampled speeds. [`movement.hpp`](../include/bricks/schwi/movement.hpp)
 provides `ObjectiveMovement` and `start_objective_movement`; periodic position
 updates feed the same geometry used for radio reachability. Strategies can
-choose weights based on current game state.
+choose weights based on current game state. Its `MovementHandle` tells where somebody is
+going, and stops them, or pauses them so that somebody else may move the device; resumed, they go on from there.
 
 [`core.hpp`](../include/bricks/schwi/core.hpp) provides per-class periodic movement
 callbacks and simulation RNG support. With the same seed and setup order the

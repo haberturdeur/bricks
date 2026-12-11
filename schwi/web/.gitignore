@@ -1,0 +1,5 @@
+node_modules/
+dist/
+public/wasm/*
+!public/wasm/.gitkeep
+!scripts/build-wasm.mjs

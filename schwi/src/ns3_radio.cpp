@@ -1,6 +1,8 @@
 #include "bricks/schwi/ns3_radio.hpp"
 
 #include <ns3/constant-position-mobility-model.h>
+
+#include <cmath>
 #include <ns3/adhoc-wifi-mac.h>
 #include <ns3/boolean.h>
 #include <ns3/constant-rate-wifi-manager.h>
@@ -164,8 +166,34 @@ class Ns3Radio final : public RadioBackend {
         m_report = std::move(report);
 
         m_channel = ns3::CreateObject<ns3::YansWifiChannel>();
-        auto loss = ns3::CreateObject<ns3::FriisPropagationLossModel>();
-        loss->SetFrequency((2412.0 + 5.0 * (m_config.channel - 1)) * 1e6);
+        const double frequency = (2412.0 + 5.0 * (m_config.channel - 1)) * 1e6;
+        ns3::Ptr<ns3::PropagationLossModel> loss;
+
+        if (m_config.path_loss_exponent) {
+            // Free-space loss at the 1 m reference: 20 log10(4 pi f / c).
+            constexpr double pi = 3.14159265358979323846;
+            const double reference = 20.0 * std::log10(4.0 * pi * frequency / 299'792'458.0);
+            auto distance = ns3::CreateObject<ns3::LogDistancePropagationLossModel>();
+            distance->SetAttribute("Exponent", ns3::DoubleValue(*m_config.path_loss_exponent));
+            distance->SetAttribute("ReferenceDistance", ns3::DoubleValue(1.0));
+            distance->SetAttribute("ReferenceLoss", ns3::DoubleValue(reference));
+            loss = distance;
+        } else {
+            auto friis = ns3::CreateObject<ns3::FriisPropagationLossModel>();
+            friis->SetFrequency(frequency);
+            loss = friis;
+        }
+
+        if (m_config.fading_m) {
+            auto fading = ns3::CreateObject<ns3::NakagamiPropagationLossModel>();
+
+            for (const char* m : {"m0", "m1", "m2"})
+                fading->SetAttribute(m, ns3::DoubleValue(*m_config.fading_m));
+
+            fading->AssignStreams(0);
+            loss->SetNext(fading);
+        }
+
         m_channel->SetPropagationLossModel(loss);
         m_channel->SetPropagationDelayModel(ns3::CreateObject<ns3::ConstantSpeedPropagationDelayModel>());
         m_tx_vector.SetMode(ns3::WifiMode("DsssRate1Mbps"));
@@ -478,7 +506,9 @@ std::function<std::unique_ptr<RadioBackend>()> ns3_radio(Ns3RadioConfig config) 
         (config.esp_now_version != EspNowVersion::V1 && config.esp_now_version != EspNowVersion::V2) ||
         config.channel < 1 || config.channel > 13 || !std::isfinite(config.tx_power_dbm) ||
         !std::isfinite(config.rx_noise_figure_db) || config.rx_noise_figure_db < 0 ||
-        !std::isfinite(config.rx_sensitivity_dbm) || config.frame_overhead_bytes > 2304)
+        !std::isfinite(config.rx_sensitivity_dbm) || config.frame_overhead_bytes > 2304 ||
+        (config.path_loss_exponent && !(std::isfinite(*config.path_loss_exponent) && *config.path_loss_exponent > 0)) ||
+        (config.fading_m && !(std::isfinite(*config.fading_m) && *config.fading_m >= 0.5)))
         throw std::invalid_argument("invalid ns-3 radio configuration");
     return [config] { return std::make_unique<Ns3Radio>(config); };
 }

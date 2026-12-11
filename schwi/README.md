@@ -100,6 +100,8 @@ int main() {
 
 - `sim.log()` records device creation, moves, broadcasts, deliveries, and drops.
 - `sim.trace()` records every scheduled event or action with parent-child links.
+- `Config::record` keeps both in memory (`Ram`, the default), streams them to a file (`File`, read back with
+  `read_records`) or drops them (`Off`); see [inspection](docs/inspection.md).
 - `bricks::schwi::testing::print_log(sim, out)` and `print_trace(sim, out)` dump readable post-run text to an output stream.
 - `bricks::schwi::visualization_json(sim)` exports `log()`, `trace()`, device metadata, and radio config as JSON for browser-based inspection.
 - `bricks::schwi::visualization_json(sim, naming_registry)` lets callers override exported `state_key`/`event_key` and `state_name`/`event_name` fields explicitly.
@@ -450,7 +452,10 @@ successful reception completion. A MAC queue discard logs `PacketDropped` with
 null RSSI because no signal was transmitted.
 
 Pass `Ns3RadioConfig` to `ns3_radio(...)` to change channel, transmit power,
-receiver noise figure/sensitivity, ESP-NOW version, or the ns-3 random run.
+receiver noise figure/sensitivity, ESP-NOW version, path loss, fading, or the ns-3
+random run. Path loss defaults to Friis free space; `path_loss_exponent` selects
+log-distance from the 1 m free-space loss, and `fading_m` adds Nakagami fading
+(1 is Rayleigh). See [the radio doc](docs/radio.md) for why and a fitted example.
 Defaults are channel 1, 20 dBm transmit power, 7 dB noise figure, and -101 dBm
 sensitivity. ESP-NOW v2 is the default, with a 1470-byte application payload
 limit; select `EspNowVersion::V1` for the 250-byte limit. The on-air body includes

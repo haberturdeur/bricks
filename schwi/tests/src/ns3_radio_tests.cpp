@@ -21,6 +21,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <utility>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
@@ -337,6 +338,57 @@ void test_external_engine_is_preserved() {
     ns3::Simulator::Destroy();
     check(destroyed == 1, "external destroy event was lost");
 }
+
+// Log-distance loss from the 1 m free-space reference shortens the reach, and
+// Nakagami fading turns its edge into a margin that seeded runs repeat.
+void test_path_loss_and_fading() {
+    const auto heard = [](Ns3RadioConfig config, double distance, int frames) {
+        Simulation sim({.seed = 42, .radio_backend_factory = ns3_radio(config)});
+        auto nodes = node_class(sim);
+        auto sender = sim.add_device(nodes);
+        auto near = sim.add_device(nodes);
+        auto far = sim.add_device(nodes);
+        sim.set_position(sender, {0, 0});
+        sim.set_position(near, {0, 1});
+        sim.set_position(far, {distance, 0});
+        for (int i = 0; i < frames; ++i)
+            sim.at(10ms + i * 20ms, sender, Send{1, 150});
+        sim.run();
+        return std::pair{sim.state<State>(near).received, sim.state<State>(far).received};
+    };
+
+    const Ns3RadioConfig free_space{.mode = Ns3RadioMode::PhyOnly, .tx_power_dbm = 20.0};
+    auto log_distance = free_space;
+    log_distance.path_loss_exponent = 5.5;
+    const auto [friis_near, friis_far] = heard(free_space, 20.0, 1);
+    const auto [log_near, log_far] = heard(log_distance, 20.0, 1);
+    check(friis_near.size() == 1 && log_near.size() == 1, "a frame at 1 m did not arrive");
+    check(std::abs(friis_near[0].rssi - log_near[0].rssi) < 0.01, "log-distance loss at 1 m is not free space's");
+    check(friis_far.size() == 1, "free space did not reach 20 m at 20 dBm");
+    check(log_far.empty(), "exponent 5.5 reached 20 m at 20 dBm");
+
+    const auto four = heard(log_distance, 4.0, 1).second;
+    check(four.size() == 1, "exponent 5.5 did not reach 4 m");
+    check(std::abs((log_near[0].rssi - four[0].rssi) - 5.5 * 10.0 * std::log10(4.0)) < 0.01,
+          "log-distance loss from 1 m to 4 m is not 10 n log10(4)");
+
+    auto faded = log_distance;
+    faded.fading_m = 1.0;
+    const auto first = heard(faded, 10.0, 100).second.size();
+    const auto again = heard(faded, 10.0, 100).second.size();
+    check(first > 0 && first < 100, "Rayleigh fading at the reach's edge did not lose some frames and keep others");
+    check(first == again, "seeded fading changed between runs");
+
+    for (const auto& bad : {Ns3RadioConfig{.path_loss_exponent = 0.0}, Ns3RadioConfig{.fading_m = 0.1}}) {
+        bool rejected = false;
+        try {
+            (void)ns3_radio(bad);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        check(rejected, "an invalid path loss or fading was accepted");
+    }
+}
 } // namespace
 
 int main() {
@@ -350,6 +402,7 @@ int main() {
         test_replay_and_ownership();
         test_upstream_parity();
         test_external_engine_is_preserved();
+        test_path_loss_and_fading();
     } catch (const std::exception& error) {
         std::cerr << "ns-3 radio validation failed: " << error.what() << '\n';
         return 1;
