@@ -1,0 +1,9 @@
+{
+  "name": "@bricks/disnet-web",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.js",
+  "scripts": { "test": "node --test test/*.test.js" },
+  "engines": { "node": ">=22" }
+}

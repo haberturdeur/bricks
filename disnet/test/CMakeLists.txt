@@ -47,6 +47,7 @@ add_disnet_host_test(disnet_hwmp_schwi_reactive_tests hwmp_schwi_reactive_tests.
 add_disnet_host_test(disnet_hwmp_schwi_root_tests hwmp_schwi_root_tests.cpp)
 add_disnet_host_test(disnet_schwi_router_tests schwi_router_tests.cpp)
 add_disnet_host_test(disnet_mux_protocol_tests mux_protocol_tests.cpp)
+add_disnet_host_test(disnet_flood_tests flood_tests.cpp)
 
 if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(disnet_esp_now_regression PRIVATE -Wall -Wextra -Wpedantic)
@@ -55,3 +56,10 @@ endif()
 
 add_test(NAME disnet_esp_now_regression COMMAND disnet_esp_now_regression)
 add_test(NAME disnet_hwmp_regression COMMAND disnet_hwmp_regression)
+
+add_disnet_host_test(disnet_mesh_protocol_tests mesh_protocol_tests.cpp)
+add_disnet_host_test(disnet_mesh_tests mesh_tests.cpp)
+add_disnet_host_test(disnet_stream_link_tests stream_link_tests.cpp)
+add_disnet_host_test(disnet_mesh_adapter_tests mesh_adapter_tests.cpp)
+target_include_directories(disnet_mesh_adapter_tests PRIVATE shims)
+add_disnet_host_test(disnet_console_tests console_tests.cpp)
