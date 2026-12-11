@@ -4,6 +4,10 @@ Devices can communicate beyond one radio hop using either bounded flooding or
 HWMP-style routes. Both wrap a transport; neither is a promise of application
 exactly-once delivery.
 
+The separate [mixed-link mesh](mixed-link-mesh.md) implements
+weighted neighborhoods, scoped forwarding and a versioned wire format over link
+adapters. Neither router described here implements that protocol.
+
 [`Flood`](../include/bricks/disnet/flood.hpp) adds a TTL byte, suppresses recently
 seen source/sequence pairs, delivers packets addressed locally or to broadcast,
 and forwards eligible traffic with decremented TTL. Its payload capacity is the

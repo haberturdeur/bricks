@@ -5,8 +5,14 @@
 
 inline constexpr std::size_t ESP_NOW_MAX_DATA_LEN_V2 = 1470;
 
+struct wifi_pkt_rx_ctrl_t {
+    signed rssi : 8;
+};
+
 struct esp_now_recv_info_t {
     const std::uint8_t* src_addr;
+    const std::uint8_t* des_addr = nullptr;
+    wifi_pkt_rx_ctrl_t* rx_ctrl = nullptr;
 };
 
 using esp_now_recv_cb_t = void (*)(const esp_now_recv_info_t*, const std::uint8_t*, int);

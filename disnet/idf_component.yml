@@ -1,3 +1,8 @@
 dependencies:
   idf:
     version: ">=5.4.0"
+
+  # Fetched from git, ESP-IDF 6.1's component manager takes it from the same commit.
+  utility:
+    path: ../utility
+    require: public

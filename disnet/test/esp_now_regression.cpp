@@ -42,6 +42,13 @@ void test_receive_uses_radio_source_not_payload_source() {
     assert(received->target == target);
     assert(received->source_seq == 77);
     assert((received->payload == std::vector<std::uint8_t>{1, 2, 3}));
+    assert(!received->rssi);
+
+    // The radio's signal strength reaches the packet.
+    wifi_pkt_rx_ctrl_t control{.rssi = -61};
+    const esp_now_recv_info_t measured{.src_addr = radio_source.data(), .rx_ctrl = &control};
+    transport.handle_receive(&measured, frame.data(), static_cast<int>(frame.size()));
+    assert(received->rssi == std::int8_t{-61});
 }
 
 void test_send_uses_packet_target_as_radio_peer() {

@@ -25,14 +25,16 @@ struct SchwiAddress {
 };
 
 class SchwiTransport {
-public:
+  public:
     using Address = SchwiAddress;
-    static constexpr std::size_t max_payload_size = 256;
+    /// As `esp_now::EspNow`: ESP-NOW v2's 1470 bytes less its 16-byte header, so that a datagram that fits the
+    /// firmware's transport fits this one.
+    static constexpr std::size_t max_payload_size = 1470 - 16;
 
     explicit SchwiTransport(Address self) : m_self(self) {}
 
     static constexpr Address broadcast_address() {
-        return Address{0xFF};
+        return Address{.value = 0xFF};
     }
 
     Address my_address() const {
@@ -61,16 +63,19 @@ public:
         m_callback = std::move(callback);
     }
 
-    void handle_radio_receive(const std::vector<std::byte>& payload) const {
+    /// `rssi`: the signal strength Schwi delivered the frame with, if the test passes it on.
+    void handle_radio_receive(const std::vector<std::byte>& payload,
+                              std::optional<std::int8_t> rssi = std::nullopt) const {
         if (!m_callback || payload.size() < k_header_size) {
             return;
         }
 
         TransportPacket<Address> packet{
-            .source = Address{static_cast<std::uint8_t>(payload[0])},
-            .target = Address{static_cast<std::uint8_t>(payload[1])},
+            .source = Address{.value = static_cast<std::uint8_t>(payload[0])},
+            .target = Address{.value = static_cast<std::uint8_t>(payload[1])},
             .source_seq = 0,
             .payload = {},
+            .rssi = rssi,
         };
         std::memcpy(&packet.source_seq, payload.data() + 2, sizeof(packet.source_seq));
         packet.payload.resize(payload.size() - k_header_size);
@@ -81,7 +86,7 @@ public:
         m_callback(std::move(packet));
     }
 
-private:
+  private:
     static constexpr std::size_t k_header_size = 2 + sizeof(std::uint32_t);
 
     Address m_self{};

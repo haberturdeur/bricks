@@ -77,6 +77,9 @@ public:
             .target = _decode_address(data + s_address_size),
             .source_seq = 0,
             .payload = {},
+            .rssi = (info != nullptr && info->rx_ctrl != nullptr)
+                        ? std::optional<std::int8_t>(static_cast<std::int8_t>(info->rx_ctrl->rssi))
+                        : std::nullopt,
         };
         std::memcpy(&packet.source_seq, data + 2 * s_address_size, sizeof(packet.source_seq));
         packet.payload.assign(data + s_header_size, data + len);

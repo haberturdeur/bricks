@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <ostream>
 #include <utility>
 #include <vector>
@@ -24,6 +25,9 @@ struct TransportPacket {
     AddressT target;
     std::uint32_t source_seq;
     std::vector<std::uint8_t> payload;
+    /// Signal strength in dBm of the last hop, when the transport measures it; a router keeps it only for a packet
+    /// heard straight from its origin.
+    std::optional<std::int8_t> rssi{};
 };
 
 template <Address AddressT>
