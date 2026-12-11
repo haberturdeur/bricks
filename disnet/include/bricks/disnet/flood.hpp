@@ -19,6 +19,7 @@ namespace bricks::disnet {
 template <Transport TransportT> class Flood {
   public:
     struct Config {
+        /// Hops a packet travels: 1 reaches the neighbors only.
         std::uint8_t ttl = 15;
     };
     using Transport = TransportT;
@@ -46,8 +47,9 @@ template <Transport TransportT> class Flood {
         send(std::move(packet), m_config.ttl);
     }
 
+    /// Sends a packet `ttl` hops far; a TTL of 0 would reach nobody, so the packet is dropped.
     void send(TransportPacket<Address> packet, std::uint8_t ttl) {
-        if (packet.payload.size() > max_payload_size)
+        if (ttl == 0 || packet.payload.size() > max_payload_size)
             return;
 
         TransportPacket<Address> to_send{
@@ -176,8 +178,9 @@ template <Transport TransportT> class Flood {
         return target == my_address() || _is_broadcast(target);
     }
 
+    // The arriving hop was one of the TTL's hops, so only a TTL above 1 has hops left.
     bool _should_forward(const Address& target, std::uint8_t ttl) const {
-        return ttl > 0 && target != my_address();
+        return ttl > 1 && target != my_address();
     }
 
     bool _check_seen_and_mark(const Address& source, std::uint32_t source_seq) {

@@ -227,9 +227,9 @@ coverage of extraordinarily long chains of zero-cost attachments. No scope is a
 promise that every mathematically reachable station receives a packet under
 loss, resource saturation or the traversal limit.
 
-`Mesh` cost limits are 0–32. Coming from Flood, a TTL `t` becomes
-`cost_limit = t + 1`, which preserves reach on a radio-only path. Do not
-silently reinterpret a TTL-zero neighborhood send as a cost-zero send.
+`Mesh` cost limits are 0–32. Coming from Flood, whose TTL counts hops, a TTL
+`t` becomes `cost_limit = t`, which preserves reach on a radio-only path. A
+TTL-1 neighborhood send is a cost-1 send, not a cost-zero one.
 
 ## Forwarding algorithm and duplicate state
 

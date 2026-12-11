@@ -13,6 +13,17 @@ seen source/sequence pairs, delivers packets addressed locally or to broadcast,
 and forwards eligible traffic with decremented TTL. Its payload capacity is the
 underlying transport capacity minus its header. Oversized sends are dropped.
 
+A Flood TTL is the number of hops a packet travels: TTL 1 reaches the sender's
+neighbors and nobody passes it on, TTL `n` reaches `n` hops. A receiver
+forwards a packet only if it arrived with a TTL above 1, with one less
+(`_should_forward`). `send` drops a packet with TTL 0, which would reach nobody.
+`Config::ttl` (15) is the TTL of `send` without one. Before, a receiver forwarded while the TTL was
+above 0, so TTL 0 reached the neighbors and TTL `n` travelled `n + 1` hops.
+
+`Hwmp` frames keep the older count: a frame is forwarded while its TTL is above
+0, so its TTLs count forwards, not hops. Whether HWMP should follow Flood is not
+decided.
+
 [`Hwmp`](../include/bricks/disnet/hwmp.hpp) discovers routes through PREQ/PREP,
 optionally emits proactive root announcements, invalidates routes with PERR,
 and queues bounded pending traffic during discovery. `Config` controls TTLs,

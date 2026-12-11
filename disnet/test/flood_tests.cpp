@@ -1,5 +1,6 @@
 #include "bricks/disnet/flood.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
@@ -85,19 +86,51 @@ void rebooted_sender_is_heard() {
     require(delivered == 15, "duplicates must still be dropped");
 }
 
-void ttl_can_be_set_per_packet() {
+/// Counts the hops a packet sent with `ttl` travels along a line of nodes, each hearing only its neighbors.
+std::size_t hops_along_a_line(std::uint8_t ttl) {
+    constexpr std::size_t length = 8;
+    std::vector<std::unique_ptr<RecordingTransport>> transports;
+    std::vector<std::unique_ptr<Flood>> nodes;
+    std::size_t farthest = 0;
+
+    for (std::uint8_t i = 0; i < length; ++i) {
+        transports.push_back(std::make_unique<RecordingTransport>(Address{static_cast<std::uint8_t>(i + 1)}));
+        nodes.push_back(std::make_unique<Flood>(*transports[i]));
+        nodes[i]->register_callback([&, i](Packet) { farthest = std::max<std::size_t>(farthest, i); });
+    }
+
+    nodes[0]->send(broadcast(1), ttl);
+
+    for (std::size_t from = 0; from + 1 < length; ++from) {
+        for (const auto& packet : transports[from]->_sent)
+            nodes[from + 1]->handle_packet(packet);
+    }
+
+    return farthest;
+}
+
+/// A TTL counts hops: 1 reaches the neighbors only, and nobody passes it on.
+void ttl_is_the_number_of_hops() {
     RecordingTransport sender_transport(Address{1}), receiver_transport(Address{2});
     Flood sender(sender_transport), receiver(receiver_transport);
     std::size_t delivered = 0;
     receiver.register_callback([&](Packet) { ++delivered; });
 
-    sender.send(broadcast(1), 0);
+    sender.send(broadcast(1), 1);
     receiver.handle_packet(sender_transport._sent.back());
-    require(delivered == 1 && receiver_transport._sent.empty(), "a packet with TTL 0 is delivered but not forwarded");
+    require(delivered == 1 && receiver_transport._sent.empty(), "a packet with TTL 1 is delivered but not forwarded");
 
     sender.send(broadcast(2));
     receiver.handle_packet(sender_transport._sent.back());
     require(delivered == 2 && receiver_transport._sent.size() == 1, "other packets are forwarded");
+
+    const auto sent = sender_transport._sent.size();
+    sender.send(broadcast(3), 0);
+    require(sender_transport._sent.size() == sent, "a packet with TTL 0 is not sent");
+
+    require(hops_along_a_line(1) == 1, "TTL 1 travels one hop");
+    require(hops_along_a_line(2) == 2, "TTL 2 travels two hops");
+    require(hops_along_a_line(5) == 5, "TTL 5 travels five hops");
 }
 
 /// A packet keeps its signal strength only when it came straight from its origin, not through a forwarder.
@@ -177,7 +210,7 @@ void origin_is_known_behind_forwarders() {
 int main() {
     origin_is_known_behind_forwarders();
     rebooted_sender_is_heard();
-    ttl_can_be_set_per_packet();
+    ttl_is_the_number_of_hops();
     signal_strength_only_from_the_origin();
     std::cout << "Flood tests passed\n";
 }
