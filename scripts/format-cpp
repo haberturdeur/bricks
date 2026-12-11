@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+
+"""Format C/C++ and apply Bricks' semantic vertical-spacing rules."""
+
+from __future__ import annotations
+
+import argparse
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+
+CPP_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx"}
+CONTROL_START = re.compile(
+    r"^(?P<indent>\s*)(?:(?:}\s*)?else\s+)?(?P<kind>if|for|while)\s*(?:constexpr\s*)?\("
+)
+PLAIN_CONTROL = re.compile(r"^(?P<indent>\s*)(?:else|do)\s*$")
+BRACE_FOLLOWERS = ("}", "else", "catch", "while", ");", "];", ",", ";", "#")
+
+
+def matching_parenthesis(lines: list[str], line_index: int, column: int) -> tuple[int, int] | None:
+    depth = 0
+    quoted: str | None = None
+    escaped = False
+
+    for current in range(line_index, len(lines)):
+        start = column if current == line_index else 0
+        for offset in range(start, len(lines[current])):
+            character = lines[current][offset]
+
+            if quoted:
+                if escaped:
+                    escaped = False
+                elif character == "\\":
+                    escaped = True
+                elif character == quoted:
+                    quoted = None
+                continue
+
+            if character in {'"', "'"}:
+                quoted = character
+            elif character == "(":
+                depth += 1
+            elif character == ")":
+                depth -= 1
+                if depth == 0:
+                    return current, offset
+
+    return None
+
+
+def indentation(line: str) -> int:
+    return len(line) - len(line.lstrip())
+
+
+def unbraced_body_end(lines: list[str], header_end: int, header_indent: int) -> tuple[int, int] | None:
+    body = header_end + 1
+    while body < len(lines) and not lines[body].strip():
+        body += 1
+
+    if body == len(lines) or indentation(lines[body]) <= header_indent:
+        return None
+
+    last = body
+    following = body + 1
+    while following < len(lines):
+        if lines[following].strip() and indentation(lines[following]) <= header_indent:
+            break
+        if lines[following].strip():
+            last = following
+        following += 1
+
+    return last, following
+
+
+def semantic_spacing(source: str) -> str:
+    lines = source.splitlines(keepends=True)
+    blank_after: set[int] = set()
+
+    for index, line in enumerate(lines):
+        match = CONTROL_START.search(line)
+        if not match:
+            plain = PLAIN_CONTROL.search(line)
+            if not plain:
+                continue
+            header_end = index
+            header_indent = len(plain.group("indent"))
+        else:
+            opening = line.find("(", match.start())
+            closing = matching_parenthesis(lines, index, opening)
+            if not closing:
+                continue
+
+            header_end, closing_column = closing
+            if "{" in lines[header_end][closing_column + 1 :]:
+                continue
+            header_indent = len(match.group("indent"))
+
+        body = unbraced_body_end(lines, header_end, header_indent)
+        if not body:
+            continue
+
+        body_end, following = body
+        if following == len(lines):
+            continue
+
+        next_line = lines[following].lstrip()
+        if not next_line.startswith(BRACE_FOLLOWERS):
+            blank_after.add(body_end)
+
+    for index, line in enumerate(lines):
+        if line.strip() != "}":
+            continue
+
+        following = index + 1
+        while following < len(lines) and not lines[following].strip():
+            following += 1
+
+        if following == len(lines):
+            continue
+
+        next_line = lines[following].lstrip()
+        if not next_line.startswith(BRACE_FOLLOWERS):
+            blank_after.add(index)
+
+    output: list[str] = []
+    for index, line in enumerate(lines):
+        output.append(line)
+        if index in blank_after and index + 1 < len(lines) and lines[index + 1].strip():
+            output.append("\n")
+
+    return "".join(output)
+
+
+def tracked_cpp_files() -> list[Path]:
+    result = subprocess.run(
+        ["git", "ls-files", "-z"], check=True, stdout=subprocess.PIPE
+    )
+    return [
+        Path(name.decode())
+        for name in result.stdout.split(b"\0")
+        if name and Path(name.decode()).suffix.lower() in CPP_SUFFIXES
+    ]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--check", action="store_true", help="report files that need formatting")
+    parser.add_argument("paths", nargs="*", type=Path, help="files to format; defaults to tracked C/C++ files")
+    arguments = parser.parse_args()
+    paths = arguments.paths or tracked_cpp_files()
+    paths = [path for path in paths if path.is_file() and path.suffix.lower() in CPP_SUFFIXES]
+
+    if not paths:
+        return 0
+
+    if arguments.check:
+        failures: list[Path] = []
+        for path in paths:
+            result = subprocess.run(
+                ["clang-format", str(path)], check=False, stdout=subprocess.PIPE
+            )
+            formatted = semantic_spacing(result.stdout.decode())
+            if result.returncode or formatted != path.read_text():
+                failures.append(path)
+
+        for path in failures:
+            print(f"{path}: requires formatting", file=sys.stderr)
+
+        return 1 if failures else 0
+
+    for path in paths:
+        result = subprocess.run(
+            ["clang-format", str(path)], check=False, stdout=subprocess.PIPE
+        )
+        if result.returncode:
+            return result.returncode
+
+        source = path.read_text()
+        formatted = semantic_spacing(result.stdout.decode())
+        if formatted == source:
+            continue
+        path.write_text(formatted)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
