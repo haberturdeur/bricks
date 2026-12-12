@@ -4,6 +4,7 @@
 #include "bricks/disnet/network.hpp"
 
 #include <cstring>
+#include <deque>
 #include <stdexcept>
 #include <vector>
 
@@ -12,9 +13,9 @@ namespace bricks::disnet::mesh {
 /**
  * @brief Bounded flooding with hop limits and link-kind filters over any set of links. See docs/mixed-link-mesh.md.
  *
- * Queued datagrams live in one byte arena, each taking its own length. Own messages are refused (`Busy`) when they do
- * not fit, never dropped; forwarded ones are dropped least urgent first and expire. All methods, adapter access
- * included, run on one main-loop thread.
+ * Queued datagrams live in one byte arena, each taking its own length. Own messages are never dropped: one that does
+ * not fit evicts less urgent forwarded datagrams, or is refused (`Busy`). Forwarded ones are dropped least urgent first
+ * and expire. All methods, adapter access included, run on one main-loop thread.
  */
 class Mesh {
   public:
@@ -27,7 +28,8 @@ class Mesh {
         std::size_t arena_bytes = 5120;     ///< Bytes of every queued datagram together.
         std::size_t packets = 16;           ///< Queued datagrams, own and forwarded.
         std::size_t local_packets = 4;      ///< Own datagrams queued at once.
-        std::size_t seen = 64;              ///< Messages remembered against duplicates.
+        std::size_t seen = 512;             ///< Most messages remembered against duplicates at once.
+        std::uint64_t seen_ms = 4000;       ///< How long a message is remembered: two forwarding queue lifetimes.
         std::size_t input_per_link = 8;     ///< Datagrams read from a link per poll.
         std::size_t output_per_link = 4;    ///< Datagrams written to a link per poll.
         std::size_t forwarded_per_link = 8; ///< Forwarded datagrams waiting for one link.
@@ -41,7 +43,7 @@ class Mesh {
 
     struct Stats {
         std::uint64_t malformed = 0, wrong_domain = 0, stale_session = 0, filtered = 0;
-        std::uint64_t duplicates = 0, conflicts = 0, seen_evicted = 0, identity_conflicts = 0;
+        std::uint64_t duplicates = 0, conflicts = 0, seen_evicted = 0, identity_conflicts = 0, late_forwarded = 0;
         std::uint64_t pool_dropped = 0, evicted = 0, egress_dropped = 0, expired = 0, cancelled = 0;
         std::uint64_t sent = 0, data = 0;
         std::size_t packet_high_water = 0, arena_high_water = 0;
@@ -49,9 +51,10 @@ class Mesh {
 
     Mesh(Config config, std::span<Link* const> links)
         : m_config(config), m_ports(links.size()), m_packets(config.packets), m_order(config.packets),
-          m_seen(config.seen), m_arena(std::make_unique<std::uint8_t[]>(config.arena_bytes)) {
+          m_arena(std::make_unique<std::uint8_t[]>(config.arena_bytes)) {
         if (!station_id(config.self) || links.size() > max_links || config.arena_bytes < datagram_bytes ||
             config.packets < 2 || !config.local_packets || config.local_packets >= config.packets || !config.seen ||
+            config.seen_ms < config.queue_lifetime_ms ||
             !config.input_per_link || !config.output_per_link || !config.forwarded_per_link ||
             config.forward_burst_bytes < datagram_bytes || !config.forward_bytes_per_second)
             throw std::invalid_argument("invalid mesh configuration");
@@ -61,7 +64,7 @@ class Mesh {
                 throw std::invalid_argument("null or repeated mesh link");
 
             m_ports[i].adapter = links[i];
-            m_ports[i].credit = config.forward_burst_bytes;
+            m_ports[i].credit = std::uint64_t{config.forward_burst_bytes} * 1000;
         }
     }
 
@@ -76,15 +79,41 @@ class Mesh {
         return m_stats;
     }
 
-    /** @brief Bytes this mesh took from the heap at construction, allocator overhead excluded. */
+    /**
+     * @brief Bytes this mesh holds on the heap, allocator overhead excluded: what it took at construction and the
+     * duplicate records it keeps now, at most `Config::seen`.
+     */
     std::size_t heap_bytes() const {
         return m_config.arena_bytes + m_packets.size() * (sizeof(Pending) + sizeof(std::size_t)) +
                m_seen.size() * sizeof(Seen) + m_ports.size() * sizeof(Port);
     }
 
-    /** @brief Whether the next own message of up to `payload_bytes` is `Queued`. */
+    /** @brief Whether the next own message of up to `payload_bytes` is `Queued` without evicting anything. */
     bool writable() const {
         return m_local < m_config.local_packets && free_slot() && m_config.arena_bytes - m_used >= datagram_bytes;
+    }
+
+    /**
+     * @brief Whether the next own message of up to `payload_bytes` and this priority is `Queued`, evicting forwarded
+     * datagrams less urgent than it if need be.
+     */
+    bool writable(std::uint8_t priority) const {
+        if (writable())
+            return true;
+
+        if (m_local >= m_config.local_packets)
+            return false;
+
+        auto slots = free_slots();
+        auto room = m_config.arena_bytes - m_used;
+        for (const auto& p : m_packets) {
+            if (p.used && !p.local && p.packet.priority > priority) {
+                ++slots;
+                room += p.size;
+            }
+        }
+
+        return slots && room >= datagram_bytes;
     }
 
     SendResult send(const SendOptions& options, std::span<const std::uint8_t> payload) {
@@ -99,14 +128,19 @@ class Mesh {
         packet.ttl = options.ttl;
         packet.priority = options.priority;
         packet.payload = payload;
-        if (packet.kind == Kind::Neighborhood)
-            packet.ttl = 1;
+        packet.ttl = packet.kind == Kind::Neighborhood ? 1 : std::min(packet.ttl, max_ttl);
 
         if (!valid(packet) || packet.ttl == 0 || (packet.kind == Kind::Root && packet.ttl < min_root_ttl))
             throw std::invalid_argument("invalid mesh send options");
 
-        if (!writable())
+        if (!writable(packet.priority))
             return SendResult::Busy;
+
+        // An own message is never dropped, so it takes the room of less urgent forwarded ones.
+        while (!writable()) {
+            release(*victim(packet.priority));
+            ++m_stats.evicted;
+        }
 
         ++m_sequence;
         auto& pending = admit(packet, *free_slot());
@@ -177,10 +211,12 @@ class Mesh {
         std::uint32_t generation = 0;
     };
 
+    /// A message whose copies may come again, from its first copy for `Config::seen_ms`.
     struct Seen {
-        bool used = false, copied = false; ///< `copied`: a copy arrived; every later one is a duplicate.
         MessageId id;
         std::uint32_t fingerprint = 0;
+        std::uint64_t at = 0;   ///< When its first copy came.
+        bool forwarded = false; ///< A copy of it went into the queue to be passed on.
     };
 
     struct Port {
@@ -188,16 +224,16 @@ class Mesh {
         LinkState state{};
         bool active = false, conflict = false, prefer_local = true;
         std::uint64_t refilled = 0;
-        std::uint64_t credit = 0; ///< Bytes of forwarding it may send now, radio only.
+        std::uint64_t credit = 0; ///< Forwarding it may send now, radio only, in thousandths of a byte.
     };
 
     Config m_config;
     std::vector<Port> m_ports;
     std::vector<Pending> m_packets;
     std::vector<std::size_t> m_order;
-    std::vector<Seen> m_seen;
+    std::deque<Seen> m_seen; ///< Oldest first.
     std::unique_ptr<std::uint8_t[]> m_arena;
-    std::size_t m_next_seen = 0, m_used = 0, m_local = 0;
+    std::size_t m_used = 0, m_local = 0;
     std::uint32_t m_sequence = 0;
     std::uint64_t m_now = 0, m_order_counter = 0;
     bool m_polling = false;
@@ -373,18 +409,22 @@ class Mesh {
         }
     }
 
-    Seen& remember(const Packet& packet) {
+    /// The record of a message, and whether this is its first copy. Records outlive every queued copy of theirs.
+    std::pair<Seen*, bool> remember(const Packet& packet) {
+        while (!m_seen.empty() && m_now - m_seen.front().at >= m_config.seen_ms)
+            m_seen.pop_front();
+
         for (auto& seen : m_seen)
-            if (seen.used && seen.id == packet.id)
-                return seen;
+            if (seen.id == packet.id)
+                return {&seen, false};
 
-        auto& seen = m_seen[m_next_seen];
-        m_next_seen = (m_next_seen + 1) % m_seen.size();
-        if (seen.used)
+        if (m_seen.size() >= m_config.seen) {
+            m_seen.pop_front();
             ++m_stats.seen_evicted;
+        }
 
-        seen = {.used = true, .id = packet.id, .fingerprint = fingerprint(packet)};
-        return seen;
+        m_seen.push_back({.id = packet.id, .fingerprint = fingerprint(packet), .at = m_now});
+        return {&m_seen.back(), true};
     }
 
     /// Whether a packet as it is may go out on a link of this kind.
@@ -445,26 +485,33 @@ class Mesh {
         const bool local = packet->target == broadcast() || packet->target == m_config.self;
         const bool onward = packet->target != m_config.self && forwardable(*packet, index);
         bool data = local;
+        Seen* seen = nullptr;
         // Over radio alone, a copy straight from its origin that goes no further cannot come again: nothing to remember.
         if (onward || packet->physical > 1 || !radio_only()) {
-            auto& seen = remember(*packet);
-            if (seen.fingerprint != fingerprint(*packet)) {
+            const auto [record, first] = remember(*packet);
+            if (record->fingerprint != fingerprint(*packet)) {
                 ++m_stats.conflicts;
                 return;
             }
 
-            // As Flood: only the first copy counts, even if a later one has more hops left.
-            if (seen.copied) {
-                ++m_stats.duplicates;
-                return;
+            // Only the first copy is delivered. A later one goes on only if no copy went on before, as the first came
+            // with no hop left or found no room, and this one can.
+            if (!first) {
+                if (record->forwarded || !onward) {
+                    ++m_stats.duplicates;
+                    return;
+                }
+
+                data = false;
+                ++m_stats.late_forwarded;
             }
 
-            seen.copied = true;
+            seen = record;
         }
 
         // Schedule before callbacks, which may send or cancel queued work.
-        if (onward)
-            forward(*packet, index);
+        if (onward && forward(*packet, index) && seen)
+            seen->forwarded = true;
 
         // A callback may run just after this poll sampled its clock. Never expose a future timestamp.
         const auto received_at = std::min(input.received_at_ms, m_now);
@@ -474,13 +521,14 @@ class Mesh {
             deliver(*packet, packet->payload, received_at, heard_from_origin ? input.rssi : std::nullopt, receive);
     }
 
-    void forward(const Packet& packet, std::size_t ingress) {
+    /// Whether the packet was queued for at least one link.
+    bool forward(const Packet& packet, std::size_t ingress) {
         const auto size = packet.encoded_size();
         while (!fits_forwarded(size)) {
             auto* worst = victim(packet.priority);
             if (!worst) {
                 ++m_stats.pool_dropped;
-                return;
+                return false;
             }
 
             release(*worst);
@@ -490,8 +538,12 @@ class Mesh {
         auto& pending = admit(packet, *free_slot());
         schedule(pending, ingress);
         // Forwarded packets never wait for a future attachment.
-        if (!pending.links)
+        if (!pending.links) {
             release(pending);
+            return false;
+        }
+
+        return true;
     }
 
     void deliver(const Packet& p, std::span<const std::uint8_t> payload, std::uint64_t received_at,
@@ -574,14 +626,15 @@ class Mesh {
 
         const bool radio = port.state.role == Role::Radio;
         if (radio) {
-            const auto gained = (m_now - port.refilled) * m_config.forward_bytes_per_second / 1000;
-            port.credit = std::min<std::uint64_t>(m_config.forward_burst_bytes, port.credit + gained);
+            // Kept in thousandths of a byte, so that frequent polls lose no fraction of the rate.
+            const auto gained = (m_now - port.refilled) * m_config.forward_bytes_per_second;
+            port.credit = std::min<std::uint64_t>(std::uint64_t{m_config.forward_burst_bytes} * 1000, port.credit + gained);
             port.refilled = m_now;
         }
 
         for (std::size_t n = 0; n < m_config.output_per_link; ++n) {
             auto* selected = choose(index, true);
-            if (selected && !selected->local && radio && port.credit < selected->size)
+            if (selected && !selected->local && radio && port.credit < selected->size * 1000)
                 selected = choose(index, false);
 
             if (!selected)
@@ -599,7 +652,7 @@ class Mesh {
             }
 
             if (radio && !p.local)
-                port.credit -= p.size;
+                port.credit -= p.size * 1000;
 
             port.prefer_local = !p.local;
             ++m_stats.sent;

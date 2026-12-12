@@ -72,8 +72,10 @@ Every message carries a **kind**, a **TTL** in hops and a **priority**:
 | 3 | reserved | rejected |
 
 A TTL counts hops as Flood's did (bricks `c027d422`): TTL 1 reaches the neighbours
-and nobody passes it on. `send` throws `std::invalid_argument` for a TTL of 0, above
-63, or below 2 for `Root`; a `Neighborhood` send always gets TTL 1. A kind and a 6-bit TTL share one byte, the priority has its own, and a message toward the root never goes out with TTL 1.
+and nobody passes it on. `send` throws `std::invalid_argument` for a TTL of 0, or
+below 2 for `Root`; a TTL above 63 goes out as 63, and a `Neighborhood` send always
+gets TTL 1. An application that raises its TTL thus never fails in the middle of a
+send. A kind and a 6-bit TTL share one byte, the priority has its own, and a message toward the root never goes out with TTL 1.
 
 Which links a kind may use is station configuration, `Mesh::Config::routes`, one
 bit per link kind for each message kind, checked on arrival and going out. The
@@ -82,8 +84,9 @@ per-message link bitset.
 
 A **priority** of 0 is the most urgent and 15 the least. The mesh sends the most
 urgent first and, when full, drops the least urgent forwarded datagram first. Own
-messages are never dropped: they are refused (`Busy`) when they do not fit, and the
-application keeps them. 
+messages are never dropped. One that does not fit evicts forwarded datagrams less
+urgent than itself; if that is not enough it is refused (`Busy`), and the application
+keeps it.
 
 The wire carries the TTL left before the receiving link. `traverse` charges the
 link it arrived on: one hop (none for a neighbourhood message on a cost-0 link) and
@@ -100,17 +103,27 @@ For every datagram received:
 2. Refuse a kind the link may not carry, or a copy with no hop or transmission left
    (`Stats::filtered`).
 3. Find the duplicate record of (origin, boot, sequence); a different fingerprint of
-   the immutable fields is a conflict. Every copy after the first is a duplicate,
-   even one with more hops left, as with Flood.
+   the immutable fields is a conflict. Only the first copy is delivered. A later
+   copy is a duplicate, unless no copy has gone on yet and this one can: the first
+   may have come with no hop left, or found no room in the queue. Such a copy is
+   forwarded and not delivered (`Stats::late_forwarded`).
 4. Deliver if the target is broadcast or this station; forward if the target is not
    this station and some link may still carry it.
 
-Duplicate records keep (ID, 32-bit fingerprint) in a
-FIFO ring of `Config::seen` (64). Only messages that can come again take one: over
-radio alone, a copy heard straight from its origin that goes no further cannot,
-which keeps every station's neighbourhood advertisements out of the ring. Eviction
-or reboot removes the duplicate guarantee; the mesh does not promise exactly-once
-delivery, and applications keep their own sequence numbers.
+A duplicate record keeps the ID, a 32-bit fingerprint, when the first copy came and
+whether a copy went on. Records last `Config::seen_ms` (4 s), twice the time a
+forwarded copy may wait in a queue, so a copy that waited at its sender and at one
+relay still finds its record. At most `Config::seen` (512) are kept; beyond that the
+oldest goes early (`Stats::seen_evicted`). Only messages that can come again take
+one: over radio alone, a copy heard straight from its origin that goes no further
+cannot, which keeps every station's neighbourhood advertisements out of the records.
+Eviction or reboot removes the duplicate guarantee; the mesh does not promise
+exactly-once delivery, and applications keep their own sequence numbers.
+
+Forwarding a later copy only when none went on is narrower than passing on every
+copy with more hops left, which cost 380 frames a minute in Tet's fixed-TTL grid
+(see Evidence). It mends the reach a first copy lost, at most one more
+transmission per message and station.
 
 `Received` gives the ID, target, kind, TTL left, hops taken, priority, local arrival
 time and payload. `rssi` is set only for a message heard over radio straight from
@@ -122,14 +135,16 @@ is not reflected back.
 
 ## Queues, memory and pacing
 
-All sizes are runtime configuration, allocated once at construction:
+All sizes are runtime configuration, allocated once at construction, except the
+duplicate records, which grow and shrink with traffic up to `seen`:
 
 | `Mesh::Config` | Default | |
 | --- | ---: | --- |
 | `arena_bytes` | 5,120 | one byte arena for every queued datagram, each taking its own length |
 | `packets` | 16 | queued datagrams, own and forwarded |
 | `local_packets` | 4 | own datagrams queued at once |
-| `seen` | 64 | duplicate records |
+| `seen` | 512 | most duplicate records at once |
+| `seen_ms` | 4,000 | how long a duplicate record lasts; at least `queue_lifetime_ms` |
 | `input_per_link`, `output_per_link` | 8, 4 | per poll |
 | `forwarded_per_link` | 8 | forwarded datagrams waiting for one link |
 | `queue_lifetime_ms` | 2,000 | a forwarded datagram not sent by then is dropped |
@@ -137,27 +152,34 @@ All sizes are runtime configuration, allocated once at construction:
 
 `writable()` guarantees that the next own send of up to 1,447 bytes is `Queued`:
 fewer than `local_packets` own datagrams wait, a slot is free and a largest
-datagram fits. A forwarded datagram is admitted only if it leaves that much room
+datagram fits. `writable(priority)` says the same for a message of that priority,
+counting the room of forwarded datagrams less urgent than it, which `send` evicts. A forwarded datagram is admitted only if it leaves that much room
 and a slot; otherwise it evicts less urgent forwarded ones or is dropped. The arena
 packs itself when only its gaps are large enough.
 
 The mesh does not pace own messages: the application's scheduler does (Tet's
 `Airtime` checks `writable()` before asking a source for a frame). It paces only
-what it forwards over radio, by bytes, so relaying cannot fill the air. Among
+what it forwards over radio, by bytes, so relaying cannot fill the air. The credit
+is kept in thousandths of a byte, so a station polled every millisecond forwards
+at the configured rate, also below 1,000 B/s. Among
 datagrams of equal priority, own and forwarded take turns, then first in first out.
 
 A link reconnect or state change drops forwarded datagrams waiting for it; own
 datagrams wait for a link again.
 
 `RadioLink::Config::queue` and `StreamLink::Config::queue` size the received-datagram
-queues, also byte rings (`PacketQueue`, 4,096 bytes and 32 / 8 datagrams by default),
-large enough for a long main-loop pass. A datagram handed out by `receive()` stays
+queues, also byte rings (`PacketQueue`, 4,096 bytes and 32 / 8 datagrams by default).
+The default radio ring holds only 2 datagrams of 1,464 bytes; a firmware that hears
+large frames sizes it larger. `input_per_link` caps what one poll reads; a firmware
+that polls once per main-loop pass sets it to its ring's datagram count, so each
+pass empties the ring. A datagram handed out by `receive()` stays
 valid until the next `receive` or `poll` of its link.
 
-Measured on x86-64 (host tests print them): `sizeof(Mesh)` 392 bytes and 8,256 bytes
-of heap with one link at the defaults; `RadioLink` adds its 4,096-byte ring and
-33 entries of about 48 bytes, about 5.7 KB. A radio-only station thus takes about
-14 KB. `sizeof(StreamLink)` is 7,512 bytes plus its 4 KB ring. Heap on a board is
+Measured on x86-64 (host tests print them): `sizeof(Mesh)` 456 bytes and 6,976 bytes
+of heap at construction with one link at the defaults; duplicate records add 32
+bytes each while they last, at most 16 KB at 512. `RadioLink` adds its 4,096-byte
+ring and 33 entries of about 48 bytes, about 5.7 KB. A radio-only station thus
+takes about 13 KB, and up to 29 KB with every duplicate record taken. `sizeof(StreamLink)` is 7,512 bytes plus its 4 KB ring. Heap on a board is
 measured with Tet's firmware.
 
 ## Wire format (version 3, profile 2)
@@ -239,10 +261,12 @@ Host tests, run with `cmake -S disnet/test -B <dir>`, build, `ctest`:
 
 - `disnet_mesh_protocol_tests`: golden bytes, truncations, reserved kind and flags,
   neighbourhood TTL, largest unicast in one ESP-NOW frame, hop and fuse charging.
-- `disnet_mesh_tests`: single delivery, a later copy with more hops left a duplicate, conflicts, rssi only
+- `disnet_mesh_tests`: single delivery, a later copy forwarded only when no copy
+  went on, duplicate records by time and their cap, conflicts, rssi only
   from the origin, unicast filtering, sessions and identity conflicts, kind routes,
-  TTL ranges, own messages refused and never dropped or expired, byte-paced
-  forwarding, priorities and eviction, zero-cost cycles, and 400 random graphs
+  TTL ranges and the cap at 63, own messages refused and never dropped or expired,
+  own urgent messages evicting less urgent forwarded ones, byte-paced
+  forwarding with fractional credit at 900 B/s, priorities and eviction, zero-cost cycles, and 400 random graphs
   for TTL 1 and TTL 3 where every station receives at most once, only where an
   exhaustive walk reaches, and always when it is the origin's neighbour.
 - `disnet_stream_link_tests`: CRC vector, every split of a fully escaped largest

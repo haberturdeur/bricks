@@ -240,14 +240,20 @@ void sessions() {
         return false;
     };
 
-    require(refused(Kind::Root, 0) && refused(Kind::Root, 1) && refused(Kind::Flood, 0) && refused(Kind::Flood, 64),
-            "a message toward the root has a TTL of at least 2, any other of 1 to 63");
+    require(refused(Kind::Root, 0) && refused(Kind::Root, 1) && refused(Kind::Flood, 0),
+            "a message toward the root has a TTL of at least 2, any other at least 1");
     require(limited.send({.kind = Kind::Root, .ttl = 2}, forty_two) == SendResult::Queued &&
                 limited.send({.kind = Kind::Flood, .ttl = 63}, forty_two) == SendResult::Queued,
             "TTLs in range are taken");
 
     require(limited.send({.kind = Kind::Neighborhood, .ttl = 5}, forty_two) == SendResult::Queued,
             "a neighbourhood message ignores the TTL it is given");
+
+    require(limited.send({.kind = Kind::Flood, .ttl = 200}, forty_two) == SendResult::Queued,
+            "a TTL above 63 is taken");
+    radio_only.sent.clear();
+    limited.poll(2, collect(events));
+    require(radio_only.sent.size() == 4 && radio_only.sent.back().ttl == max_ttl, "and goes out as 63");
 }
 
 void more_hops_left() {
@@ -269,17 +275,120 @@ void more_hops_left() {
     p.physical = 1;
     incoming.inject(p, id(3));
     mesh.poll(0, collect(events));
-    require(events.size() == 1 && outgoing.sent.empty() && mesh.stats().duplicates == 1,
-            "as with Flood, a later copy is a duplicate even with more hops left");
+    require(events.size() == 1 && outgoing.sent.size() == 1 && mesh.stats().late_forwarded == 1,
+            "a later copy with hops left goes on when no copy went on before, and is not delivered again");
+
+    p.ttl = 3;
+    incoming.inject(p, id(3));
+    mesh.poll(0, collect(events));
+    require(events.size() == 1 && outgoing.sent.size() == 1 && mesh.stats().duplicates == 1,
+            "once a copy went on, every later one is a duplicate");
 
     auto q = packet(1, 3);
     q.id.sequence = 1;
     q.physical = 1;
     incoming.inject(q, id(3));
     mesh.poll(0, collect(events));
-    require(events.size() == 2 && outgoing.sent.size() == 1, "a first copy with hops left goes on");
-    require(outgoing.sent[0].ttl == 2 && outgoing.sent[0].physical == 2, "the receiver charged the hop once");
+    require(events.size() == 2 && outgoing.sent.size() == 2, "a first copy with hops left goes on");
+    require(outgoing.sent[1].ttl == 2 && outgoing.sent[1].physical == 2, "the receiver charged the hop once");
     require(incoming.sent.empty(), "point-to-point ingress is not reflected");
+
+    q.ttl = 5;
+    incoming.inject(q, id(3));
+    mesh.poll(0, collect(events));
+    require(outgoing.sent.size() == 2 && mesh.stats().duplicates == 2, "a copy with more hops left than one that went on is a duplicate");
+}
+
+/// Duplicate records last `Config::seen_ms`, however many messages come in between, up to `Config::seen`.
+void duplicates_by_time() {
+    FakeLink incoming, outgoing;
+    incoming.current = {true, Role::Ethernet, 1, id(3), 103};
+    outgoing.current = {true, Role::Ethernet, 1, id(4), 104};
+    std::array<Link*, 2> links{&incoming, &outgoing};
+    Mesh mesh({.self = id(2), .boot = 102, .seen = 200}, links);
+
+    // A hundred messages in 300 ms: more than the 64 records a fixed ring of the old default held.
+    for (unsigned n = 0; n < 100; ++n) {
+        auto p = packet(1, 3);
+        p.id.sequence = n;
+        incoming.inject(p, id(3), n * 3);
+        mesh.poll(n * 3, {});
+    }
+
+    const auto sent = outgoing.sent.size();
+    auto first = packet(1, 3);
+    incoming.inject(first, id(3));
+    mesh.poll(3500, {});
+    require(outgoing.sent.size() == sent && mesh.stats().duplicates == 1 && mesh.stats().seen_evicted == 0,
+            "a late copy within the time is a duplicate");
+
+    incoming.inject(first, id(3));
+    mesh.poll(4001, {});
+    require(outgoing.sent.size() == sent + 1, "after it, the record is gone and the copy is new");
+
+    for (unsigned n = 0; n < 250; ++n) {
+        auto p = packet(5, 3);
+        p.id.sequence = n;
+        incoming.inject(p, id(3));
+    }
+
+    while (!incoming.incoming.empty())
+        mesh.poll(4002, {});
+
+    require(mesh.stats().seen_evicted == 150, "beyond `seen` records the oldest go early");
+}
+
+/// Forwarding credit keeps fractions of a byte, so a rate under 1,000 B/s still forwards when polled every millisecond.
+void fractional_credit() {
+    FakeLink ingress, radio;
+    ingress.current = {true, Role::Ethernet, 1, id(9), 109};
+    radio.current.role = Role::Radio;
+    std::array<Link*, 2> links{&ingress, &radio};
+    Mesh mesh({.self = id(2), .boot = 102, .forward_bytes_per_second = 900, .forward_burst_bytes = 1500}, links);
+    const std::vector<std::uint8_t> payload(100 - 17, 1);
+    std::size_t bytes = 0;
+    for (unsigned ms = 0; ms <= 10'000; ++ms) {
+        if (ms % 50 == 0) {
+            auto p = packet(9);
+            p.id.sequence = ms;
+            p.payload = payload;
+            ingress.inject(p, id(9), ms);
+        }
+
+        mesh.poll(ms, {});
+    }
+
+    for (const auto& sent : radio.sent)
+        bytes += sent.size;
+
+    require(bytes >= 1500 + 9 * 900 - 100 && bytes <= 1500 + 10 * 900, "900 B/s polled every millisecond forwards 900 B/s");
+}
+
+/// An own message that does not fit takes the room of less urgent forwarded ones; a less urgent one is refused.
+void own_messages_evict_forwarded() {
+    FakeLink ingress, radio;
+    ingress.current = {true, Role::Ethernet, 1, id(9), 109};
+    radio.current.role = Role::Radio;
+    radio.result = TransmitResult::Busy;
+    std::array<Link*, 2> links{&ingress, &radio};
+    Mesh mesh({.self = id(2), .boot = 102, .arena_bytes = 4500}, links);
+    const std::vector<std::uint8_t> large(payload_bytes, 1);
+    for (unsigned n = 0; n < 2; ++n) {
+        auto p = packet(9);
+        p.id.sequence = n;
+        p.priority = 8;
+        p.payload = large;
+        ingress.inject(p, id(9));
+    }
+
+    mesh.poll(0, {});
+    require(mesh.send({.kind = Kind::Root, .ttl = 3, .priority = 4}, large) == SendResult::Queued, "an own uplink fits");
+    require(!mesh.writable() && !mesh.writable(9) && mesh.writable(0), "no room but by evicting a less urgent one");
+    require(mesh.send({.kind = Kind::Flood, .ttl = 3, .priority = 9}, forty_two) == SendResult::Busy,
+            "a less urgent own message is refused");
+    require(mesh.send({.kind = Kind::Flood, .ttl = 3, .priority = 0}, forty_two) == SendResult::Queued &&
+                mesh.stats().evicted == 1,
+            "an urgent own message evicts a forwarded one");
 }
 
 void own_messages() {
@@ -586,6 +695,9 @@ int main() {
     delivery();
     sessions();
     more_hops_left();
+    duplicates_by_time();
+    fractional_credit();
+    own_messages_evict_forwarded();
     own_messages();
     forwarding_budget_and_priorities();
     graphs();
