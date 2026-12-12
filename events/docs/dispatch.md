@@ -12,7 +12,12 @@ Both use `detail::EventLoopImpl`, with default-loop and basic-loop adapters for
 payloads must be appropriate for that lifetime and representation. It is not
 general C++ object serialization. `post_isr` delegates to IDF's ISR API and its
 configuration requirements. Default-loop creation is tracked globally and rejects
-double creation; basic-loop destruction deletes its own IDF loop. Do not infer
+double creation; basic-loop destruction deletes its own IDF loop. A basic loop
+made without a task of its own (no `task_name` in its `esp_event_loop_args_t`)
+dispatches only when its owner calls `run(ticks)`, which runs the handlers on
+the calling task; the default loop and a basic loop with a task throw from
+`run`. That lets a firmware that keeps its state on one task, such as a main
+loop, take events through a loop without handing them to another task. Do not infer
 managed handler cleanup or default-loop deletion merely from wrapper lifetime.
 
 [`concepts.hpp`](../include/bricks/events/concepts.hpp) separately defines portable

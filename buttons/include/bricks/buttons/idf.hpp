@@ -40,19 +40,22 @@ class GpioPair {
 };
 
 /// A receiver of a `Pair`'s events that posts each to `Loop`, an `events::EventLoop` or `EventLoopManaged` of
-/// `EventBase`: its handlers then run on the loop's task.
+/// `EventBase`: its handlers then run on the loop's task, or, for a basic loop without one, in its owner's `run`.
 template <typename Loop>
 class LoopSender {
   public:
-    explicit LoopSender(Loop& loop) : m_loop(loop) {}
+    /// @param wait How long a post may wait for room in the loop's queue: 0 for a loop that only the same task runs,
+    /// which would otherwise wait for itself; a full queue then throws.
+    explicit LoopSender(Loop& loop, TickType_t wait = portMAX_DELAY) : m_loop(loop), m_wait(wait) {}
 
     template <typename Event>
     void send(const Event& event) {
-        m_loop.post(event);
+        m_loop.post(event, m_wait);
     }
 
   private:
     Loop& m_loop;
+    TickType_t m_wait;
 };
 
 } // namespace bricks::buttons

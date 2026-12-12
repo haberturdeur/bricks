@@ -68,6 +68,12 @@ struct EventLoopImpl {
 
     virtual void unregister_handler(esp_event_base_t base, std::int32_t event_id, esp_event_handler_instance_t handler) = 0;
 
+    /// Dispatches posted events on the calling task, for up to `ticks_to_run`: only a basic loop made without a task of its
+    /// own can.
+    virtual void run(TickType_t) {
+        throw std::runtime_error("Only a basic event loop without a task runs on the caller's");
+    }
+
     virtual ~EventLoopImpl() = default;
 };
 
@@ -133,7 +139,7 @@ public:
         CHECK_IDF_ERROR(esp_event_loop_create(&args, &_event_loop));
     }
 
-    void run(TickType_t ticks_to_run) {
+    void run(TickType_t ticks_to_run) override {
         CHECK_IDF_ERROR(esp_event_loop_run(_event_loop, ticks_to_run));
     }
 
@@ -295,6 +301,11 @@ public:
                         &ev, sizeof(E), task_unblocked);
     }
 
+    /// For a basic loop made with no `task_name`: dispatches what was posted to it on the calling task, for up to `ticks`.
+    void run(TickType_t ticks = 0) {
+        _impl->run(ticks);
+    }
+
     template<typename E>
         requires((Bases::template contains<E>() || ...))
     static consteval int32_t id() {
@@ -417,6 +428,11 @@ public:
         _impl->post_isr(Selected::base_value,
                         Selected::template id<E>(),
                         &ev, sizeof(E), task_unblocked);
+    }
+
+    /// For a basic loop made with no `task_name`: dispatches what was posted to it on the calling task, for up to `ticks`.
+    void run(TickType_t ticks = 0) {
+        _impl->run(ticks);
     }
 
     template<typename E>

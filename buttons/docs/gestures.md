@@ -23,7 +23,10 @@ at any time, and `Pair::held()` the debounced levels.
   `GpioPair` reads two pins that a button connects to ground, with their
   pull-ups. `EventBase` is the events' `events::Base` (`BRICKS_BUTTONS_EVENT`,
   defined in `idf.cpp`), and `LoopSender` a receiver that posts every event to
-  an `events::EventLoop`, whose handlers then run on the loop's task.
+  an `events::EventLoop`, whose handlers then run on the loop's task. A
+  firmware that keeps its state on its main loop gives the events a basic loop
+  without a task, posts with no wait, and calls the loop's `run` in each pass,
+  so that the handlers run on the main loop too.
 
 ## The state machine
 
