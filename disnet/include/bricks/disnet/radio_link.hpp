@@ -26,6 +26,12 @@ concept Radio = requires(T radio, std::span<const std::uint8_t> frame, typename 
 /// Initialize the radio first. The radio must outlive this adapter.
 template <Radio RadioT> class RadioLink final : public Link {
   public:
+    /// Frames the radio delivered while the link was up, and their bytes, whether the queue held them or not: what the
+    /// station heard on the air, every copy counted, to judge how busy the channel is.
+    struct Heard {
+        std::uint64_t frames = 0, bytes = 0;
+    };
+
     struct Config {
         /// Frames held between the radio's callback and the mesh's poll: enough for the longest main-loop pass.
         PacketQueue::Config queue{.bytes = 4096, .packets = 32};
@@ -49,6 +55,9 @@ template <Radio RadioT> class RadioLink final : public Link {
                 ++queue->malformed;
                 return;
             }
+
+            ++queue->heard.frames;
+            queue->heard.bytes += frame.size();
 
             const LinkPacket meta{
                 .previous_hop = source, .generation = queue->generation, .received_at_ms = now, .rssi = rssi};
@@ -104,6 +113,11 @@ template <Radio RadioT> class RadioLink final : public Link {
         return m_queue->malformed;
     }
 
+    Heard heard() const {
+        std::lock_guard lock(m_queue->mutex);
+        return m_queue->heard;
+    }
+
   private:
     struct Queue {
         explicit Queue(PacketQueue::Config config) : packets(config) {}
@@ -111,6 +125,7 @@ template <Radio RadioT> class RadioLink final : public Link {
         std::mutex mutex;
         PacketQueue packets;
         std::uint64_t generation = 1, overflow = 0, malformed = 0;
+        Heard heard;
         bool up = true;
     };
 

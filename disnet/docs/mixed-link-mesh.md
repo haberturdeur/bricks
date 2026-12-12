@@ -173,7 +173,10 @@ The default radio ring holds only 2 datagrams of 1,464 bytes; a firmware that he
 large frames sizes it larger. `input_per_link` caps what one poll reads; a firmware
 that polls once per main-loop pass sets it to its ring's datagram count, so each
 pass empties the ring. A datagram handed out by `receive()` stays
-valid until the next `receive` or `poll` of its link.
+valid until the next `receive` or `poll` of its link. `RadioLink::heard()` counts
+every frame the radio delivered while up, and its bytes, also those the ring had no
+room for: an application judges from it how busy the channel is, as the mesh
+delivers each message once however many copies were on the air.
 
 Measured on x86-64 (host tests print them): `sizeof(Mesh)` 456 bytes and 6,976 bytes
 of heap at construction with one link at the defaults; duplicate records add 32

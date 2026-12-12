@@ -99,6 +99,8 @@ void shared_radio() {
         b.callback(id(1), a.sent[0], std::nullopt);
 
     require(rb.overflow() == 8, "radio queue holds what its bytes allow");
+    require(rb.heard().frames >= 10 && rb.heard().bytes >= 10 * a.sent[0].size(),
+            "every frame heard is counted, also those the queue had no room for");
 
     RadioLink<FakeRadio> large(c, [] { return 0; }, {.queue = {.bytes = 16 * datagram_bytes, .packets = 64}});
     for (unsigned n = 0; n < 10; ++n)
