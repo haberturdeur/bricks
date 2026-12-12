@@ -291,5 +291,20 @@ frames, 136 against 130 ms on air, 23 against 24 of 49 claims acknowledged. Befo
 the mesh counted only a message's first copy, passing on later copies with more
 hops left cost 380 frames a minute in the fixed-TTL case.
 
+Those runs read each frame the moment it arrived. Run as Tet's firmware runs the
+mesh instead, one poll per 20 ms loop pass with the firmware's 48-frame radio ring
+(Tet's `Cadence::Firmware`), the same 100-device crowd on ns-3 (seeds 1 to 3, 120 s)
+showed what the mesh lost. With a ring of 64 duplicate records and 8 datagrams read
+per poll, records were evicted 0.1 to 1.1 million times a run, late copies went out
+again, and the air reached 109 to 321 % at 9 to 34 frames per device a second;
+shared values took up to 5.7 s to reach every device. With records kept by time
+(`seen_ms`), later copies only where the first went nowhere, and fractional credit,
+no record was evicted early, the air fell to 113 to 119 % at 9.5 to 10 frames, and
+values arrived within 1.8 s; the ring still overflowed 0.7 million times a run, as
+8 reads per poll leave most of it. Reading the whole ring each pass
+(`input_per_link` 48), with Tet's own changes to what it sends, brought the air to
+57 % at 2.9 frames, overflow to at most 38 frames, and values within 1.6 s (Tet's
+docs/radio.md has the table).
+
 Not yet measured on boards: 1,470-byte raw ESP-NOW frames and rssi, heap with a
 loaded game, receive-queue overflow during long ticks.
