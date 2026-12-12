@@ -1,3 +1,3 @@
 # buttons feature docs
 
-- [Gestures of two buttons](gestures.md)
+- [Gestures of a group of buttons](gestures.md)
