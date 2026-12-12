@@ -4,6 +4,7 @@ A collection of **ESP-IDF/C++ components** and support packages for various proj
 
 ## Components
 
+- **buttons** - Gestures of two buttons (clicks, double clicks, holds, a click of both) as bricks events, host-tested, with a GPIO and event-loop side for ESP-IDF.
 - **chronicler** - Append-only flash event log with sync/disposal metadata and ESP-IDF test/example apps.
 - **disnet** - Low-level transport + routing primitives (including ESP-NOW adapter) for mesh-style communication.
 - **emlabcpp** - ESP-IDF wrapper/component packaging for upstream `emlabcpp`.
@@ -20,6 +21,7 @@ Feature behaviour and rationale live in each component's own `docs/` folder.
 
 | Component | Feature docs |
 | --- | --- |
+| Buttons | [Gestures of two buttons](buttons/docs/README.md) |
 | Chantry | [Versioned state repository](chantry/docs/README.md) |
 | Chronicler | [Persistent flash log](chronicler/docs/README.md) |
 | Disnet | [Transport, routing and packet dispatch](disnet/docs/README.md) |
