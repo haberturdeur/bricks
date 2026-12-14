@@ -39,7 +39,7 @@ network's forwarding path; it is an implementation choice.
 [`protocol.js`](../web/src/protocol.js) matches
 [`mesh_protocol.hpp`](../include/bricks/disnet/mesh_protocol.hpp) and
 [`stream_protocol.hpp`](../include/bricks/disnet/stream_protocol.hpp): version 4,
-profile 2, 16-byte headers (22 with a target), 1,447-byte payloads, little-endian
+profile 2, 16-byte headers and 6 bytes per target (up to 15), 1,447-byte payloads, little-endian
 fields, escaped stream records and CRC32C. Session nonces and the Hello's boot use
 `BigInt`; a packet's boot is the low 16 bits. The stream decoder bounds decoded
 records to 1,536 bytes, retains at most 3,074 raw candidate bytes for console
@@ -65,7 +65,7 @@ and then awaits platform cleanup. Late I/O completion from an old attachment can
 change its replacement. Opening device choosers is always the caller's explicit
 user action, never an automatic reconnect.
 
-`send(payload, { kind, ttl, target, priority })` copies a `Uint8Array` of at most
+`send(payload, { kind, ttl, targets, priority })` copies a `Uint8Array` of at most
 1,447 bytes and returns `Queued`, `Busy`, `NotReady` or `TooLarge`; invalid options
 throw (a `Root` message needs TTL 2 or more; a `Neighborhood` one always has TTL 1). `Queued` confirms only
 local admission. Four datagrams may wait behind the one active session write, and
@@ -75,9 +75,11 @@ is `Neighborhood`. Self-addressed sends deliver locally after admission.
 
 Ingress charges a hop as the C++ mesh does: every link for `Flood` and `Root`
 messages; for a `Neighborhood` message USB takes none, Bluetooth one, and Ethernet
-refuses it. `message` events carry origin, boot, sequence, target, kind, TTL left,
+refuses it. `message` events carry origin, boot, sequence, targets, kind, TTL left,
 priority, payload and receive time; since 0.4.0 no count of transmissions, which
-left the wire. Domain, kind, TTL, identity and
+left the wire. Since 0.5.0 a message names a list of targets (an empty one for
+everyone in reach) instead of one target or broadcast; one naming another station
+is not delivered. Domain, kind, TTL, identity and
 direct-peer boot checks precede delivery. A 128-entry FIFO cache compares exact
 immutable packet bytes; every copy after the first is a duplicate, and suppression
 ends at eviction.
@@ -193,7 +195,7 @@ they do not prove browser/OS API availability.
 Remaining integration is explicit: firmware binary USB ownership, the BLE GATT
 service, real desktop/Android permission and throughput checks,
 a user-facing connect screen, and optional native Android packaging. The
-library is version 0.4.0; the mesh wire is version 4, profile 2.
+library is version 0.5.0; the mesh wire is version 4, profile 2.
 
 The optional [console-sharing extension](console-sharing.md) adds `log` events
 with byte chunks, a `framed` flag and receive time. These diagnostics are separate

@@ -18,7 +18,7 @@ before(() => {
 after(() => { if (directory) rmSync(directory, { recursive: true, force: true }); });
 test('JavaScript wire vectors equal independently encoded C++ packets and records', () => {
   const boot = 0xfedcba9876543210n, station = '020000000002';
-  const packet = encodePacket({ domain: 7, origin: station, target: 'ffffffffffff', boot: 0x3210, sequence: 42,
+  const packet = encodePacket({ domain: 7, origin: station, targets: [], boot: 0x3210, sequence: 42,
     kind: PacketKind.Root, ttl: 10, priority: 4, payload: Uint8Array.of(0x7d, 0x7e, 0) });
   const hello = encodeHello({ nonce: 0xabcdef0123456789n, station, boot, domain: 7, role: Role.Usb });
   const expected = [packet, hello, encodeRecord(Kind.Hello, hello)].map(x => Buffer.from(x).toString('hex'));

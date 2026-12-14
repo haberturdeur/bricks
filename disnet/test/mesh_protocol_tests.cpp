@@ -18,12 +18,13 @@ int main() {
     Packet p;
     p.domain = 0x07;
     p.id = {{{1, 2, 3, 4, 5, 6}}, 0x0201, 0x06050403};
-    p.target = {{7, 8, 9, 10, 11, 12}};
+    const std::array<std::uint8_t, 6> one_target{7, 8, 9, 10, 11, 12};
+    p.targets = {one_target};
     p.kind = Kind::Flood;
     p.ttl = 3;
     p.priority = 5;
     p.payload = two;
-    // flags: version 4, unicast; kind Flood and TTL 3 in one byte; priority 5.
+    // version 4 and one target; kind Flood and TTL 3 in one byte; priority 5.
     const std::vector<std::uint8_t> golden = {0x14, 7, 1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6, 1 | 3 << 2, 5,
                                               7,    8, 9, 10, 11, 12, 0xaa, 0xbb};
     std::array<std::uint8_t, datagram_bytes> bytes{};
@@ -31,7 +32,8 @@ int main() {
     require(size == golden.size() && std::equal(golden.begin(), golden.end(), bytes.begin()), "golden wire bytes");
 
     const auto decoded = decode(golden);
-    require(decoded && decoded->id == p.id && decoded->domain == p.domain && decoded->target == p.target &&
+    require(decoded && decoded->id == p.id && decoded->domain == p.domain && decoded->targets.size() == 1 &&
+                decoded->targets[0] == StationId{{7, 8, 9, 10, 11, 12}} &&
                 decoded->kind == Kind::Flood && decoded->ttl == 3 &&
                 decoded->priority == 5 && decoded->payload.size() == 2 &&
                 decoded->payload[1] == 0xbb,
@@ -43,7 +45,7 @@ int main() {
     for (const auto offset : {0, 15}) {
         auto bad = golden;
         bad[offset] = 255;
-        require(!decode(bad), "malformed flags or priority rejected");
+        require(!decode(bad), "malformed version byte or priority rejected");
     }
 
     auto version3 = golden;
@@ -64,16 +66,38 @@ int main() {
 
     bad = golden;
     std::fill_n(bad.begin() + header_bytes, 6, 255);
-    require(!decode(bad), "broadcast spelled as a unicast target rejected");
+    require(!decode(bad), "broadcast spelled as a target rejected");
 
-    p.target = broadcast();
+    p.targets = {};
     size = encode(p, bytes);
-    require(size == header_bytes + 2 && decode(std::span(bytes).first(*size))->target == broadcast(),
-            "a broadcast carries no target");
+    require(size == header_bytes + 2 && decode(std::span(bytes).first(*size))->targets.empty(),
+            "a message for everyone carries no target");
+
+    // Multicast: the count in the first byte's high four bits, the targets in order.
+    const std::array<StationId, 3> three{StationId{{2, 0, 0, 0, 0, 1}}, StationId{{2, 0, 0, 0, 0, 2}},
+                                         StationId{{2, 0, 0, 0, 0, 3}}};
+    std::array<std::uint8_t, max_targets * target_bytes> target_buffer{};
+    p.targets = *encode_targets(three, target_buffer);
+    size = encode(p, bytes);
+    const auto multicast = decode(std::span(bytes).first(*size));
+    require(size == header_bytes + 3 * target_bytes + 2 && bytes[0] == (4 | 3 << 4) && multicast &&
+                multicast->targets.size() == 3 && multicast->targets[2] == three[2] &&
+                multicast->payload.size() == 2 && fingerprint(*multicast) == fingerprint(p),
+            "three targets round trip");
+
+    std::array<StationId, max_targets + 1> too_many_targets{};
+    require(!encode_targets(too_many_targets, target_buffer), "at most fifteen targets");
+
+    const std::vector<std::uint8_t> crowded(payload_bytes - 2 * target_bytes, 1);
+    p.payload = crowded;
+    require(encode(p, bytes) == datagram_bytes, "each target after the first takes six bytes of the payload's room");
+    const std::vector<std::uint8_t> overfull(payload_bytes, 1);
+    p.payload = overfull;
+    require(!encode(p, bytes), "a datagram is never larger than one with one target and the largest payload");
 
     const std::vector<std::uint8_t> most(payload_bytes, 42);
     p.payload = most;
-    p.target = {{7, 8, 9, 10, 11, 12}};
+    p.targets = {one_target};
     size = encode(p, bytes);
     require(size == datagram_bytes && decode(bytes)->payload.size() == payload_bytes,
             "a unicast of the largest payload fits one ESP-NOW frame");

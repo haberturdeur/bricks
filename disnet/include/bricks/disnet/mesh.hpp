@@ -131,16 +131,22 @@ class Mesh {
 
     /// @throws std::invalid_argument For invalid options, or `From::Alias` without an alias.
     SendResult send(const SendOptions& options, std::span<const std::uint8_t> payload, From from = From::Self) {
-        if (payload.size() > payload_bytes)
+        if (payload.size() > payload_bytes ||
+            header_bytes + options.targets.size() * target_bytes + payload.size() > datagram_bytes)
             return SendResult::TooLarge;
 
         if (from == From::Alias && m_config.alias == StationId{})
             throw std::invalid_argument("mesh send from an alias it does not have");
 
+        std::array<std::uint8_t, max_targets * target_bytes> targets{};
+        const auto encoded = encode_targets(options.targets, targets);
+        if (!encoded)
+            throw std::invalid_argument("more mesh targets than a message carries");
+
         Packet packet;
         packet.domain = m_config.domain;
         packet.id = {from == From::Alias ? m_config.alias : m_config.self, m_config.boot, m_sequence};
-        packet.target = options.target;
+        packet.targets = *encoded;
         packet.kind = options.kind;
         packet.ttl = options.ttl;
         packet.priority = options.priority;
@@ -206,12 +212,14 @@ class Mesh {
             if (!pending.used || pending.scheduled)
                 continue;
 
-            if (own(pending.packet.target)) {
+            // An own message to this station is delivered here; one to it alone goes no further.
+            if (!pending.packet.targets.empty() && to_me(pending.packet))
                 deliver(pending.packet, pending.packet.payload, m_now, std::nullopt, receive);
+
+            if (to_me_alone(pending.packet))
                 release(pending);
-            } else {
+            else
                 schedule(pending, std::nullopt);
-            }
         }
 
         for (std::size_t i = 0; i < m_ports.size(); ++i)
@@ -307,7 +315,7 @@ class Mesh {
             auto& p = m_packets[m_order[n]];
             std::memmove(m_arena.get() + cursor, m_arena.get() + p.offset, p.size);
             p.offset = cursor;
-            p.packet.payload = bytes(p).subspan(p.header);
+            point(p);
             cursor += p.size;
         }
 
@@ -322,11 +330,18 @@ class Mesh {
         pending = {.used = true, .packet = packet, .offset = offset, .size = size, .header = size - packet.payload.size(),
                    .born = m_now, .order = m_order_counter++};
         encode(packet, bytes(pending));
-        pending.packet.payload = bytes(pending).subspan(pending.header);
+        point(pending);
         m_used += size;
         m_stats.packet_high_water = std::max(m_stats.packet_high_water, m_packets.size() - free_slots());
         m_stats.arena_high_water = std::max(m_stats.arena_high_water, m_used);
         return pending;
+    }
+
+    /// Points a queued packet's targets and payload at its bytes in the arena.
+    void point(Pending& pending) {
+        const auto encoded = bytes(pending);
+        pending.packet.targets = {encoded.subspan(header_bytes, pending.header - header_bytes)};
+        pending.packet.payload = encoded.subspan(pending.header);
     }
 
     void release(Pending& pending) {
@@ -444,6 +459,30 @@ class Mesh {
         return {&m_seen.back(), true};
     }
 
+    /// Whether a packet is for this station: for everyone, or naming it, by its address or its alias, among its targets.
+    bool to_me(const Packet& packet) const {
+        if (packet.targets.empty())
+            return true;
+
+        for (std::size_t i = 0; i < packet.targets.size(); ++i)
+            if (own(packet.targets[i]))
+                return true;
+
+        return false;
+    }
+
+    /// Whether a packet is for this station and no other.
+    bool to_me_alone(const Packet& packet) const {
+        if (packet.targets.empty())
+            return false;
+
+        for (std::size_t i = 0; i < packet.targets.size(); ++i)
+            if (!own(packet.targets[i]))
+                return false;
+
+        return true;
+    }
+
     /// Whether this station is `station`, by its address or its alias.
     bool own(const StationId& station) const {
         return station == m_config.self || (station == m_config.alias && m_config.alias != StationId{});
@@ -512,8 +551,8 @@ class Mesh {
             return;
         }
 
-        const bool local = packet->target == broadcast() || own(packet->target);
-        const bool onward = !own(packet->target) && forwardable(*packet, index);
+        const bool local = to_me(*packet);
+        const bool onward = !to_me_alone(*packet) && forwardable(*packet, index);
         bool data = local;
         Seen* seen = nullptr;
         const bool heard_from_origin = port.state.role == Role::Radio && input.previous_hop == packet->id.origin;
@@ -579,7 +618,7 @@ class Mesh {
                  std::optional<std::int8_t> rssi, const ReceiveHandler& handler) {
         ++m_stats.data;
         if (handler)
-            handler({p.id, p.target, p.kind, p.ttl, p.priority, received_at, rssi, payload});
+            handler({p.id, p.targets, p.kind, p.ttl, p.priority, received_at, rssi, payload});
     }
 
     void schedule(Pending& pending, std::optional<std::size_t> ingress) {

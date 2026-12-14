@@ -54,7 +54,7 @@ that plays on it and the root on the computer at its USB. `send(options, payload
 Mesh::From::Alias)` sends from the alias, with the station's boot and its one
 sequence counter. Everywhere else the alias counts as the station itself: copies of
 its own messages are dropped, another boot claiming it is an identity conflict, a
-message to it is delivered and not passed on, and a stream peer claiming it is
+message naming it among its targets is delivered, and a stream peer claiming it is
 refused. Without an alias (all zero), the mesh is as before.
 
 Link kinds (`Role`) and their **cost**:
@@ -132,8 +132,9 @@ For every datagram received:
    copy is a duplicate, unless no copy has gone on yet and this one can: the first
    may have come with no hop left, or found no room in the queue. Such a copy is
    forwarded and not delivered (`Stats::late_forwarded`).
-4. Deliver if the target is broadcast or this station; forward if the target is not
-   this station and some link may still carry it.
+4. Deliver if the message names no target, or names this station (or its alias)
+   among its targets; forward unless this station is its only target, if some link
+   may still carry it.
 
 A duplicate record keeps the ID, a 32-bit fingerprint, when the first copy came and
 whether a copy went on. Records last `Config::seen_ms` (4 s), twice the time a
@@ -150,13 +151,30 @@ copy with more hops left, which cost 380 frames a minute in Tet's fixed-TTL grid
 (see Evidence). It mends the reach a first copy lost, at most one more
 transmission per message and station.
 
-`Received` gives the ID, target, kind, TTL left, priority, local arrival time and
-payload. `rssi` is set only for a message heard over radio straight from its origin
+`Received` gives the ID, targets, kind, TTL left, priority, local arrival time and
+payload; the targets view bytes valid only during the callback. `rssi` is set only for a message heard over radio straight from its origin
 (last hop = origin; a station never passes on its own messages).
 
 Over radio, forwarding is never suppressed because a datagram arrived on that radio:
 other stations may not have heard its sender. On a point-to-point link the datagram
 is not reflected back.
+
+## Targets
+
+A message names up to 15 final **targets** (`SendOptions::targets`), or none for
+everyone its kind and TTL reach. Targets are final destinations, never next hops:
+a targeted message travels as any other, every station on its way passes it on,
+and only the stations it names deliver it. One that names only this station goes no
+further from here, and an own message to this station is delivered at once.
+
+The original disnet carried a list of targets in its header; the mesh first kept a
+single optional one, and the list came back because one frame to several
+neighbours (Tet's answers to the initiators of several transactions) saves the
+airtime of a frame each. Each target takes six bytes of the datagram, and from the
+second on of the payload's room: a datagram is never larger than one with one
+target and the largest payload, so memory sized by `datagram_bytes` still holds
+any. `send` refuses more than 15 targets (`std::invalid_argument`) and a payload
+that does not fit beside them (`TooLarge`).
 
 ## Queues, memory and pacing
 
@@ -216,22 +234,25 @@ All integers are little-endian; IDs are six bytes in MAC display order.
 
 | Bytes | Field |
 | ---: | --- |
-| 1 | flags: version (bits 0–3, = 4), unicast (bit 4), bits 5–7 zero |
+| 1 | version (bits 0–3, = 4), target count (bits 4–7, 0–15) |
 | 1 | domain |
 | 6 | origin |
 | 2 | boot |
 | 4 | sequence |
 | 1 | kind (bits 0–1), TTL left (bits 2–7) |
 | 1 | priority, at most 15 |
-| 6 | final target, only when unicast |
+| 6 each | final targets, as many as the count says |
 
-The header is 16 bytes, 22 with a target. The payload follows; its length comes
-from the frame. **One payload limit on every link: 1,447 bytes**, so a unicast of the
-largest payload fits one ESP-NOW v2 frame (1,470 bytes) with a byte to spare. When
+The header is 16 bytes and 6 more per target. The payload follows; its length comes
+from the frame. **One payload limit on every link: 1,447 bytes**, so a message to one
+target with the largest payload fits one ESP-NOW v2 frame (1,470 bytes) with a byte to
+spare; each further target takes six bytes of that payload. The count takes the
+bits where version 4 first had its unicast flag, so one target is the same byte as
+that flag. When
 the transmission count left the header the payload kept its size rather than grow
 by that byte: applications are sized to 1,447 (Tet's frames among them), and one
-byte is not worth changing them. Version 4 differs from version 3 only by that
-byte; a station refuses datagrams and stream Hellos of another version. It replaced the earlier fixed 184-byte profile. Splitting a message over
+byte is not worth changing them. Version 4 differs from version 3 by that byte and
+by the target count; a station refuses datagrams and stream Hellos of another version. It replaced the earlier fixed 184-byte profile. Splitting a message over
 frames was turned down: one 1,470-byte frame takes about 12.5 ms on air, eight
 240-byte frames about 22 ms, and all eight must arrive.
 
@@ -292,8 +313,11 @@ Host tests, run with `cmake -S disnet/test -B <dir>`, build, `ctest`:
 
 - `disnet_mesh_protocol_tests`: golden bytes, truncations, reserved kind and flags,
   neighbourhood TTL, largest unicast in one ESP-NOW frame, the previous version
-  refused, hop charging, and the one-cost-0-link fuse.
-- `disnet_mesh_tests`: single delivery, a later copy forwarded only when no copy
+  refused, hop charging, the one-cost-0-link fuse, three targets round trip, at most
+  fifteen, and each target after the first taking payload room.
+- `disnet_mesh_tests`: single delivery, a message for another passed on and not
+  delivered, one for this station alone not passed on, one for it among others
+  delivered and passed on, own messages to the alias and another, a later copy forwarded only when no copy
   went on, duplicate records by time and their cap, conflicts, rssi only
   from the origin, unicast filtering, sessions and identity conflicts, kind routes,
   TTL ranges and the cap at 63, own messages refused and never dropped or expired,

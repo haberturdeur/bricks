@@ -1,5 +1,5 @@
 import { Session } from "./session.js";
-import { PacketKind, BROADCAST, PAYLOAD_BYTES, MAX_TTL, stationId, integer, u64, randomNonce, bytes,
+import { PacketKind, PAYLOAD_BYTES, HEADER_BYTES, DATAGRAM_BYTES, MAX_TARGETS, MAX_TTL, stationId, integer, u64, randomNonce, bytes,
   encodePacket, decodePacket, traverse, immutablePacket, equalBytes } from "./protocol.js";
 
 /** A single-attachment leaf station. It receives routed packets but never forwards transit traffic. */
@@ -48,13 +48,14 @@ export class MeshClient extends EventTarget {
     return Promise.resolve().then(() => transport?.close(reason)).catch(error => this.#event("error", error));
   }
   /** A neighbourhood message has TTL 1; one toward the root at least 2. */
-  send(payload, { kind = PacketKind.Neighborhood, ttl = 1, target = BROADCAST, priority = 0 } = {}) {
+  send(payload, { kind = PacketKind.Neighborhood, ttl = 1, targets = [], priority = 0 } = {}) {
     bytes(payload);
-    if (payload.length > PAYLOAD_BYTES) return "TooLarge";
+    if (!Array.isArray(targets) || targets.length > MAX_TARGETS) throw new RangeError("Invalid targets");
+    if (payload.length > PAYLOAD_BYTES || HEADER_BYTES + 6 * targets.length + payload.length > DATAGRAM_BYTES) return "TooLarge";
     integer(kind, 0, 2, "kind");
     ttl = kind === PacketKind.Neighborhood ? 1 : integer(ttl, kind === PacketKind.Root ? 2 : 1, MAX_TTL, "TTL");
     const packet = { domain: this.#domain, origin: this.#self, boot: Number(this.#boot & 0xffffn), sequence: this.#sequence,
-      target: stationId(target, true), kind, ttl, priority: integer(priority, 0, 15, "priority"),
+      targets: targets.map(t => stationId(t)), kind, ttl, priority: integer(priority, 0, 15, "priority"),
       payload: payload.slice() };
     const data = encodePacket(packet);
     if (!this.ready) return "NotReady";
@@ -84,12 +85,13 @@ export class MeshClient extends EventTarget {
       while (this.#queue.length) {
         const pending = this.#queue[0];
         if (now - pending.born >= 2000) { this.#queue.shift(); this.stats.expired++; continue; }
-        if (pending.packet.target === this.#self) {
-          this.#queue.shift(); this.stats.data++;
+        if (!pending.delivered && pending.packet.targets.includes(this.#self)) {
+          pending.delivered = true; this.stats.data++;
           this.#event("message", { ...pending.packet, receivedAt: now });
           if (epoch !== this.#epoch) return;
-          continue;
         }
+        // To this station alone, it goes no further.
+        if (pending.delivered && pending.packet.targets.every(t => t === this.#self)) { this.#queue.shift(); continue; }
         if (!write && session.send(pending.data, now)) {
           this.#queue.shift(); write = session.takeWrite(now); this.stats.sent++;
         }
@@ -130,7 +132,7 @@ export class MeshClient extends EventTarget {
     // Only the first copy counts, as in the C++ mesh.
     if (seen.copied) { this.stats.duplicates++; return; }
     seen.copied = true;
-    const local = p.target === BROADCAST || p.target === this.#self;
+    const local = p.targets.length === 0 || p.targets.includes(this.#self);
     const data = local;
     if (data) { this.stats.data++; this.#event("message", { ...p, payload: p.payload.slice(), receivedAt: input.receivedAt }); }
   }

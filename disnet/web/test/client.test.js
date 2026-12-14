@@ -15,7 +15,7 @@ function setup(role = Role.Usb) {
   client.connect(transport);
   return { client, peer, transport, time(t) { now = t; } };
 }
-const packet = (extra = {}) => ({ domain: 7, origin: '020000000002', target: 'ffffffffffff', boot: 2, sequence: 1,
+const packet = (extra = {}) => ({ domain: 7, origin: '020000000002', targets: [], boot: 2, sequence: 1,
   kind: PacketKind.Flood, ttl: 3, priority: 0, payload: Uint8Array.of(9), ...extra });
 test('client delivers once; every later copy is a duplicate', async () => {
   const { client, transport } = setup(); await flush(); assert.ok(client.ready);
@@ -27,6 +27,18 @@ test('client delivers once; every later copy is a duplicate', async () => {
   transport.inject(packet({ ttl: 5, payload: Uint8Array.of(7) })); assert.equal(client.stats.conflicts, 1);
   transport.inject(packet({ sequence: 2, boot: 999 })); assert.equal(client.stats.identityConflicts, 1);
   transport.inject(packet({ sequence: 2 })); assert.equal(data.length, 2); await client.disconnect();
+});
+test('a message is delivered when it names no target, or this station among its targets', async () => {
+  const { client, transport } = setup(); await flush(); const data = [];
+  client.addEventListener('message', e => data.push(e.detail));
+  transport.inject(packet({ sequence: 1, targets: ['020000000009'] }));
+  transport.inject(packet({ sequence: 2, targets: ['020000000009', '020000000001'] }));
+  transport.inject(packet({ sequence: 3 })); await flush();
+  assert.deepEqual(data.map(d => d.sequence), [2, 3]); assert.deepEqual(data[0].targets, ['020000000009', '020000000001']);
+  assert.throws(() => client.send(Uint8Array.of(1), { targets: Array(16).fill('020000000009') }));
+  assert.equal(client.send(new Uint8Array(PAYLOAD_BYTES), { kind: PacketKind.Flood, ttl: 2,
+    targets: ['020000000009', '02000000000a'] }), 'TooLarge');
+  await client.disconnect();
 });
 test('a neighbourhood message crosses USB and Bluetooth but not Ethernet', async () => {
   for (const [role, count] of [[Role.Ethernet, 0], [Role.Usb, 1], [Role.Bluetooth, 1]]) {

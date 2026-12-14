@@ -6,6 +6,7 @@ export const BROADCAST = "ffffffffffff";
 export const PROTOCOL_VERSION = 4;
 export const HEADER_BYTES = 16;
 export const PAYLOAD_BYTES = 1447;
+export const MAX_TARGETS = 15;
 export const DATAGRAM_BYTES = HEADER_BYTES + 6 + PAYLOAD_BYTES;
 export const RECORD_BYTES = 1536;
 export const BODY_BYTES = RECORD_BYTES - 7;
@@ -49,7 +50,10 @@ function getId(input, offset) {
 }
 export function validPacket(p) {
   try {
-    integer(p.domain, 0, 255, "domain"); stationId(p.origin); stationId(p.target, true);
+    integer(p.domain, 0, 255, "domain"); stationId(p.origin);
+    if (!Array.isArray(p.targets) || p.targets.length > MAX_TARGETS) return false;
+    p.targets.forEach(t => stationId(t));
+    if (HEADER_BYTES + 6 * p.targets.length + p.payload.length > DATAGRAM_BYTES) return false;
     integer(p.boot, 0, 0xffff, "boot"); integer(p.sequence, 0, 0xffffffff, "sequence");
     integer(p.kind, 0, 2, "kind"); integer(p.ttl, 0, p.kind === PacketKind.Neighborhood ? 1 : MAX_TTL, "TTL");
     integer(p.priority, 0, 15, "priority");
@@ -59,27 +63,26 @@ export function validPacket(p) {
 }
 export function encodePacket(packet) {
   if (!validPacket(packet)) throw new RangeError("Invalid mesh packet");
-  const p = packet, unicast = p.target !== BROADCAST, header = HEADER_BYTES + (unicast ? 6 : 0);
+  const p = packet, header = HEADER_BYTES + 6 * p.targets.length;
   const out = new Uint8Array(header + p.payload.length), d = view(out);
-  out[0] = PROTOCOL_VERSION | (unicast ? 0x10 : 0); out[1] = p.domain; putId(out, 2, p.origin);
+  out[0] = PROTOCOL_VERSION | (p.targets.length << 4); out[1] = p.domain; putId(out, 2, p.origin);
   d.setUint16(8, p.boot, true); d.setUint32(10, p.sequence, true);
   out[14] = p.kind | (p.ttl << 2); out[15] = p.priority;
-  if (unicast) putId(out, HEADER_BYTES, p.target);
+  p.targets.forEach((t, i) => putId(out, HEADER_BYTES + 6 * i, t));
   out.set(p.payload, header);
   return out;
 }
 export function decodePacket(input) {
   bytes(input);
-  if (input.length < HEADER_BYTES || input.length > DATAGRAM_BYTES || (input[0] & 0x0f) !== PROTOCOL_VERSION || (input[0] & 0xe0)) return null;
-  const unicast = (input[0] & 0x10) !== 0, header = HEADER_BYTES + (unicast ? 6 : 0);
+  if (input.length < HEADER_BYTES || input.length > DATAGRAM_BYTES || (input[0] & 0x0f) !== PROTOCOL_VERSION) return null;
+  const count = input[0] >> 4, header = HEADER_BYTES + 6 * count;
   if (input.length < header) return null;
   const d = view(input);
   const p = {
     domain: input[1], origin: getId(input, 2), boot: d.getUint16(8, true), sequence: d.getUint32(10, true),
     kind: input[14] & 3, ttl: input[14] >> 2, priority: input[15],
-    target: unicast ? getId(input, HEADER_BYTES) : BROADCAST, payload: input.slice(header),
+    targets: Array.from({ length: count }, (_, i) => getId(input, HEADER_BYTES + 6 * i)), payload: input.slice(header),
   };
-  if (unicast && p.target === BROADCAST) return null;
   return validPacket(p) ? p : null;
 }
 /** Charges the link a packet arrived on: a hop, except a neighbourhood message's cost-0 links; none over cost 2. */

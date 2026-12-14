@@ -14,8 +14,8 @@ struct SendOptions {
     Kind kind = Kind::Neighborhood;
     /// Hops it may take, up to 63: at least 2 toward the root. A neighbourhood message has 1.
     std::uint8_t ttl = 1;
-    /// Final destination, never a next hop; broadcast reaches everyone in reach.
-    StationId target = broadcast();
+    /// Final destinations, never next hops, up to `max_targets`; none: everyone in reach. Copied by `send`.
+    std::span<const StationId> targets{};
     /// 0 is the most urgent, 15 the least: sent first, dropped last.
     std::uint8_t priority = 0;
     /// Local cancellation group; 0 = station lifetime.
@@ -24,7 +24,7 @@ struct SendOptions {
 
 struct Received {
     MessageId id;
-    StationId target;
+    Targets targets; ///< None if it is for everyone in reach. Valid only during the callback.
     Kind kind;
     std::uint8_t ttl;      ///< Hops it had left on arrival.
     std::uint8_t priority;

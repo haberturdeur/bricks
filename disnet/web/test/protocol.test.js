@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as p from '../src/protocol.js';
 import { Session } from '../src/session.js';
-export const packet = (overrides = {}) => ({ domain: 7, origin: '020000000001', target: p.BROADCAST,
+export const packet = (overrides = {}) => ({ domain: 7, origin: '020000000001', targets: [],
   boot: 0xfedc, sequence: 42, kind: p.PacketKind.Neighborhood, ttl: 1, priority: 3,
   payload: Uint8Array.of(0x7d, 0x7e, 0), ...overrides });
 const config = (n, role = p.Role.Usb) => ({ self: `02000000000${n}`, boot: BigInt(n), domain: 7, role, nonce: BigInt(n + 10) });
@@ -23,18 +23,23 @@ test('codec matches the C++ golden bytes, rejects truncated headers and charges 
   assert.equal(wire.length, p.HEADER_BYTES + 3);
   for (let i = 0; i < p.HEADER_BYTES; i++) assert.equal(p.decodePacket(wire.slice(0, i)), null);
   const golden = Uint8Array.of(0x14, 7, 1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6, 1 | 3 << 2, 5, 7, 8, 9, 10, 11, 12, 0xaa, 0xbb);
-  assert.deepEqual(p.encodePacket({ domain: 7, origin: '010203040506', target: '0708090a0b0c', boot: 0x0201,
+  assert.deepEqual(p.encodePacket({ domain: 7, origin: '010203040506', targets: ['0708090a0b0c'], boot: 0x0201,
     sequence: 0x06050403, kind: p.PacketKind.Flood, ttl: 3, priority: 5, payload: Uint8Array.of(0xaa, 0xbb) }), golden);
   assert.equal(p.traverse(original, p.Role.Ethernet), null);
   assert.equal(p.traverse(original, p.Role.Usb).ttl, 1);
   assert.equal(p.traverse(original, p.Role.Bluetooth).ttl, 0);
   assert.equal(p.traverse(packet({ ttl: 0 }), p.Role.Radio), null);
   assert.equal(p.HEADER_BYTES, 16);
+  const two = p.encodePacket(packet({ targets: ['020000000008', '020000000009'] }));
+  assert.equal(two[0], 4 | 2 << 4); assert.equal(two.length, p.HEADER_BYTES + 12 + 3);
+  assert.deepEqual(p.decodePacket(two).targets, ['020000000008', '020000000009']);
+  assert.throws(() => p.encodePacket(packet({ targets: Array(16).fill('020000000008') })));
+  assert.throws(() => p.encodePacket(packet({ targets: ['ffffffffffff'] })));
   const previous = golden.slice(); previous[0] = 0x13; assert.equal(p.decodePacket(previous), null);
   const flood = packet({ kind: p.PacketKind.Flood, ttl: 2 });
   assert.equal(p.traverse(flood, p.Role.Usb).ttl, 1);
   assert.equal(p.traverse(flood, p.Role.Ethernet).ttl, 1);
-  assert.equal(p.decodePacket(p.encodePacket(packet({ payload: new Uint8Array(p.PAYLOAD_BYTES), target: '020000000009' }))).payload.length,
+  assert.equal(p.decodePacket(p.encodePacket(packet({ payload: new Uint8Array(p.PAYLOAD_BYTES), targets: ['020000000009'] }))).payload.length,
     p.PAYLOAD_BYTES);
   assert.throws(() => p.encodePacket(packet({ payload: new Uint8Array(p.PAYLOAD_BYTES + 1) })));
 });

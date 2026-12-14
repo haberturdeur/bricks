@@ -91,7 +91,8 @@ int main(int argc, char** argv) {
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
         link.poll(now);
         mesh.poll(now, [&](const Received& r) {
-            mesh.send({.kind = Kind::Flood, .ttl = 2, .target = r.id.origin}, r.payload);
+            const std::array<StationId, 1> back{r.id.origin};
+            mesh.send({.kind = Kind::Flood, .ttl = 2, .targets = back}, r.payload);
             console.write(log, now);
         });
         if (now > 10000)

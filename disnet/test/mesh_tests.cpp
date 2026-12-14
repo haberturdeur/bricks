@@ -98,6 +98,11 @@ ReceiveHandler collect(std::vector<Event>& events) {
 
 const std::array<std::uint8_t, 1> forty_two{42};
 
+/// Targets naming `stations`, viewing `storage`.
+Targets targets(std::initializer_list<StationId> stations, std::array<std::uint8_t, max_targets * target_bytes>& storage) {
+    return *encode_targets(std::span(stations.begin(), stations.size()), storage);
+}
+
 Packet packet(unsigned origin = 1, std::uint8_t ttl = 3) {
     Packet p;
     p.id = {id(origin), static_cast<std::uint16_t>(100 + origin), 0};
@@ -145,18 +150,29 @@ void delivery() {
     mesh.poll(45, collect(events));
     require(events.size() == 3 && !events[2].rssi && events[2].ttl == 2, "no signal strength through a relay");
 
+    std::array<std::uint8_t, max_targets * target_bytes> storage{};
     ++p.id.sequence;
-    p.target = id(9);
+    p.targets = targets({id(9)}, storage);
     radio.inject(p, id(1), 50);
+    auto before = mesh.stats().sent;
     mesh.poll(50, collect(events));
-    require(events.size() == 3, "unicast relays do not deliver");
+    require(events.size() == 3 && mesh.stats().sent > before, "a message for another is passed on, not delivered");
 
     ++p.id.sequence;
-    p.target = id(2);
+    p.targets = targets({id(2)}, storage);
     radio.inject(p, id(1), 60);
-    const auto before = mesh.stats().sent;
+    before = mesh.stats().sent;
     mesh.poll(60, collect(events));
-    require(events.size() == 4 && mesh.stats().sent == before, "unicast destination does not forward");
+    require(events.size() == 4 && mesh.stats().sent == before, "a message for this station alone goes no further");
+
+    ++p.id.sequence;
+    p.targets = targets({id(9), id(2), id(8)}, storage);
+    radio.inject(p, id(1), 65);
+    before = mesh.stats().sent;
+    mesh.poll(65, collect(events));
+    require(events.size() == 5 && mesh.stats().sent > before,
+            "a message for this station among others is delivered and passed on");
+    p.targets = {};
 
     ++p.id.sequence;
     radio.inject(p, id(1), 71);
@@ -742,17 +758,33 @@ void alias() {
     require(events.empty() && mesh.stats().identity_conflicts == 1, "another boot claiming the alias is a conflict");
 
     auto p = packet(1);
-    p.target = id(12);
+    std::array<std::uint8_t, max_targets * target_bytes> storage{};
+    p.targets = targets({id(12)}, storage);
     radio.inject(p, id(1), 4);
     mesh.poll(4, collect(events));
     require(events.size() == 1 && radio.sent.size() == 2, "a message to the alias is delivered and not passed on");
 
-    require(mesh.send({.kind = Kind::Flood, .ttl = 3, .target = id(12)}, payload) == SendResult::Queued, "to itself");
+    const std::array<StationId, 1> to_alias{id(12)};
+    require(mesh.send({.kind = Kind::Flood, .ttl = 3, .targets = to_alias}, payload) == SendResult::Queued, "to itself");
     mesh.poll(5, collect(events));
     require(events.size() == 2 && radio.sent.size() == 2, "an own message to the alias is delivered here");
 
-    Mesh plain({.self = id(4), .boot = 104}, links);
+    const std::array<StationId, 2> to_both{id(12), id(5)};
+    require(mesh.send({.kind = Kind::Flood, .ttl = 3, .targets = to_both}, payload) == SendResult::Queued, "to two");
+    mesh.poll(6, collect(events));
+    require(events.size() == 3 && radio.sent.size() == 3, "to the alias and another: delivered here and sent");
+
+    std::array<StationId, max_targets + 1> crowd{};
     bool refused = false;
+    try {
+        mesh.send({.targets = crowd}, payload);
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    require(refused, "at most fifteen targets");
+
+    Mesh plain({.self = id(4), .boot = 104}, links);
+    refused = false;
     try {
         plain.send({}, payload, Mesh::From::Alias);
     } catch (const std::invalid_argument&) {

@@ -13,13 +13,16 @@
 namespace bricks::disnet::mesh {
 
 using StationId = MacAddress;
-/// Fixed header: flags, domain, origin, boot, sequence, kind with TTL, and priority.
+/// Fixed header: version with the target count, domain, origin, boot, sequence, kind with TTL, and priority.
 inline constexpr std::size_t header_bytes = 16;
-/// A final target follows the header only for unicast.
+/// Each final target follows the header, six bytes.
 inline constexpr std::size_t target_bytes = 6;
-/// The application payload limit on every link: a unicast datagram fits one ESP-NOW v2 frame (1470 bytes) with a byte
-/// to spare. It stays 1447 so applications sized to it are unaffected.
+/// Final targets of one message at most: the count takes the high four bits of the header's first byte.
+inline constexpr std::size_t max_targets = 15;
+/// The application payload limit: a datagram with one target fits one ESP-NOW v2 frame (1470 bytes) with a byte to
+/// spare. It stays 1447 so applications sized to it are unaffected.
 inline constexpr std::size_t payload_bytes = 1447;
+/// The largest datagram, on every link: each target after the first takes six bytes of the payload's room.
 inline constexpr std::size_t datagram_bytes = header_bytes + target_bytes + payload_bytes;
 inline constexpr std::uint8_t protocol_version = 4;
 inline constexpr std::uint16_t profile = 2;
@@ -87,11 +90,30 @@ struct MessageId {
     bool operator==(const MessageId&) const = default;
 };
 
-/// A mesh datagram; `payload` views bytes owned by the caller or by the decoded input.
+/// A message's final targets as they are on the wire, six bytes each; none for everyone in reach. Views its bytes.
+struct Targets {
+    std::span<const std::uint8_t> bytes{};
+
+    std::size_t size() const {
+        return bytes.size() / target_bytes;
+    }
+
+    bool empty() const {
+        return bytes.empty();
+    }
+
+    StationId operator[](std::size_t index) const {
+        StationId out;
+        std::copy_n(bytes.begin() + static_cast<std::ptrdiff_t>(index * target_bytes), target_bytes, out.data());
+        return out;
+    }
+};
+
+/// A mesh datagram; `targets` and `payload` view bytes owned by the caller or by the decoded input.
 struct Packet {
     std::uint8_t domain = 0;
     MessageId id{};
-    StationId target = broadcast();
+    Targets targets{};
     /// Hops the message may still take, the one it is on included: 1 reaches the neighbours only.
     std::uint8_t ttl = 1;
     Kind kind = Kind::Neighborhood;
@@ -99,12 +121,36 @@ struct Packet {
     std::span<const std::uint8_t> payload{};
 
     std::size_t encoded_size() const {
-        return header_bytes + (target == broadcast() ? 0 : target_bytes) + payload.size();
+        return header_bytes + targets.bytes.size() + payload.size();
     }
 };
 
+/// The bytes of `stations` as a packet's targets, into `out`; none if there are more than `max_targets`.
+inline std::optional<Targets> encode_targets(std::span<const StationId> stations,
+                                             std::span<std::uint8_t, max_targets * target_bytes> out) {
+    if (stations.size() > max_targets)
+        return std::nullopt;
+
+    for (std::size_t i = 0; i < stations.size(); ++i)
+        std::copy_n(stations[i].data(), target_bytes, out.begin() + static_cast<std::ptrdiff_t>(i * target_bytes));
+
+    return Targets{std::span<const std::uint8_t>(out).first(stations.size() * target_bytes)};
+}
+
+inline bool valid_targets(const Packet& p) {
+    if (p.targets.bytes.size() % target_bytes || p.targets.size() > max_targets)
+        return false;
+
+    for (std::size_t i = 0; i < p.targets.size(); ++i)
+        if (!station_id(p.targets[i]))
+            return false;
+
+    return true;
+}
+
 inline bool valid(const Packet& p) {
-    return station_id(p.id.origin) && p.target != StationId{} && p.payload.size() <= payload_bytes &&
+    return station_id(p.id.origin) && valid_targets(p) && p.payload.size() <= payload_bytes &&
+           p.encoded_size() <= datagram_bytes &&
            static_cast<unsigned>(p.kind) < known_kinds && p.ttl <= (p.kind == Kind::Neighborhood ? 1 : max_ttl) &&
            p.priority <= max_priority;
 }
@@ -172,16 +218,14 @@ inline std::optional<std::size_t> encode(const Packet& p, std::span<std::uint8_t
     if (!valid(p) || out.size() < size)
         return std::nullopt;
 
-    const bool unicast = p.target != broadcast();
-    out[0] = static_cast<std::uint8_t>(protocol_version | unsigned{unicast} << 4);
+    out[0] = static_cast<std::uint8_t>(protocol_version | p.targets.size() << 4);
     out[1] = p.domain;
     std::copy_n(p.id.origin.data(), 6, out.begin() + 2);
     wire::put(out, 8, p.id.boot, 2);
     wire::put(out, 10, p.id.sequence, 4);
     out[wire::counters] = wire::pack(p);
     out[wire::counters + 1] = p.priority;
-    if (unicast)
-        std::copy_n(p.target.data(), 6, out.begin() + header_bytes);
+    std::copy(p.targets.bytes.begin(), p.targets.bytes.end(), out.begin() + header_bytes);
 
     std::copy(p.payload.begin(), p.payload.end(), out.begin() + static_cast<std::ptrdiff_t>(size - p.payload.size()));
     return size;
@@ -189,13 +233,11 @@ inline std::optional<std::size_t> encode(const Packet& p, std::span<std::uint8_t
 
 /// Decodes a datagram; the payload views `in`.
 inline std::optional<Packet> decode(std::span<const std::uint8_t> in) {
-    if (in.size() < header_bytes || in.size() > datagram_bytes || (in[0] & 0x0f) != protocol_version ||
-        (in[0] & 0xe0) != 0)
+    if (in.size() < header_bytes || in.size() > datagram_bytes || (in[0] & 0x0f) != protocol_version)
         return std::nullopt;
 
     Packet p;
-    const bool unicast = (in[0] >> 4) & 1;
-    const auto header = header_bytes + (unicast ? target_bytes : 0);
+    const auto header = header_bytes + (in[0] >> 4) * target_bytes;
     if (in.size() < header)
         return std::nullopt;
 
@@ -207,12 +249,7 @@ inline std::optional<Packet> decode(std::span<const std::uint8_t> in) {
     p.kind = static_cast<Kind>(counters & 3);
     p.ttl = static_cast<std::uint8_t>(counters >> 2);
     p.priority = in[wire::counters + 1];
-    if (unicast) {
-        std::copy_n(in.begin() + header_bytes, 6, p.target.data());
-        if (p.target == broadcast())
-            return std::nullopt;
-    }
-
+    p.targets = {in.subspan(header_bytes, header - header_bytes)};
     p.payload = in.subspan(header);
     if (!valid(p))
         return std::nullopt;
@@ -240,8 +277,9 @@ inline std::uint32_t fingerprint(const Packet& p) {
         mix(static_cast<std::uint8_t>(p.id.sequence >> (8 * i)));
 
     mix(p.priority);
-    for (unsigned i = 0; i < 6; ++i)
-        mix(p.target.data()[i]);
+    mix(static_cast<std::uint8_t>(p.targets.size()));
+    for (const auto byte : p.targets.bytes)
+        mix(byte);
 
     for (const auto byte : p.payload)
         mix(byte);
