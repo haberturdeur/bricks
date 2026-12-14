@@ -1,5 +1,5 @@
 import {
-  Kind, Role, DATAGRAM_BYTES, HEADER_BYTES, LOG_BYTES, stationId, roleCost, integer, u64, bytes,
+  Kind, Role, PROTOCOL_VERSION, DATAGRAM_BYTES, HEADER_BYTES, LOG_BYTES, stationId, roleCost, integer, u64, bytes,
   encodeHello, decodeHello, encodeRecord, RecordDecoder, nonceBody, nonceMatches, counterBytes, readCounter,
 } from "./protocol.js";
 
@@ -47,7 +47,7 @@ export class Session {
       const h = decodeHello(body), c = this.#config;
       let validId = false;
       try { validId = !!h && stationId(h.station) !== c.self; } catch { /* Invalid remote ID. */ }
-      if (!h || !validId || h.domain !== c.domain || h.version !== 3 || h.profile !== 2 ||
+      if (!h || !validId || h.domain !== c.domain || h.version !== PROTOCOL_VERSION || h.profile !== 2 ||
           h.role !== c.role || h.reserved !== 0 || h.limit < DATAGRAM_BYTES ||
           (this.#peer && (h.station !== this.#peer.station || h.boot !== this.#peer.boot || h.nonce !== this.#peer.nonce))) {
         this.stats.incompatible++; this.close("incompatible peer"); return;

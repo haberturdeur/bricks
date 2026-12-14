@@ -54,7 +54,7 @@ export class MeshClient extends EventTarget {
     integer(kind, 0, 2, "kind");
     ttl = kind === PacketKind.Neighborhood ? 1 : integer(ttl, kind === PacketKind.Root ? 2 : 1, MAX_TTL, "TTL");
     const packet = { domain: this.#domain, origin: this.#self, boot: Number(this.#boot & 0xffffn), sequence: this.#sequence,
-      target: stationId(target, true), kind, ttl, physical: 0, priority: integer(priority, 0, 15, "priority"),
+      target: stationId(target, true), kind, ttl, priority: integer(priority, 0, 15, "priority"),
       payload: payload.slice() };
     const data = encodePacket(packet);
     if (!this.ready) return "NotReady";

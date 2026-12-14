@@ -24,7 +24,7 @@ StationId id(unsigned n) {
 
 struct Sent {
     MessageId id;
-    std::uint8_t ttl, physical, priority;
+    std::uint8_t ttl, priority;
     std::size_t size;
 };
 
@@ -62,7 +62,7 @@ struct FakeLink : Link {
             return result;
 
         const auto p = *decode(bytes);
-        sent.push_back({p.id, p.ttl, p.physical, p.priority, bytes.size()});
+        sent.push_back({p.id, p.ttl, p.priority, bytes.size()});
         if (output)
             output(bytes, now);
 
@@ -85,14 +85,14 @@ struct FakeLink : Link {
 
 struct Event {
     unsigned origin;
-    unsigned hops;
+    unsigned ttl;
     unsigned payload;
     std::optional<std::int8_t> rssi;
 };
 
 ReceiveHandler collect(std::vector<Event>& events) {
     return [&](const Received& r) {
-        events.push_back({r.id.origin.data()[5], r.hops, r.payload.empty() ? 0u : r.payload[0], r.rssi});
+        events.push_back({r.id.origin.data()[5], r.ttl, r.payload.empty() ? 0u : r.payload[0], r.rssi});
     };
 }
 
@@ -120,7 +120,7 @@ void delivery() {
     auto p = packet();
     ethernet.inject(p, id(1));
     mesh.poll(0, collect(events));
-    require(events.size() == 1 && events[0].hops == 1 && !events[0].rssi, "delivered once, no signal over Ethernet");
+    require(events.size() == 1 && events[0].ttl == 2 && !events[0].rssi, "delivered once, no signal over Ethernet");
 
     radio.inject(p, id(1), 10, 1, -40);
     mesh.poll(10, collect(events));
@@ -141,12 +141,10 @@ void delivery() {
     require(events.size() == 2 && events[1].rssi == -40, "signal strength of a message heard from its origin");
 
     ++p.id.sequence;
-    p.physical = 1;
     radio.inject(p, id(3), 45, 1, -50);
     mesh.poll(45, collect(events));
-    require(events.size() == 3 && !events[2].rssi && events[2].hops == 2, "no signal strength through a relay");
+    require(events.size() == 3 && !events[2].rssi && events[2].ttl == 2, "no signal strength through a relay");
 
-    p.physical = 0;
     ++p.id.sequence;
     p.target = id(9);
     radio.inject(p, id(1), 50);
@@ -266,13 +264,11 @@ void more_hops_left() {
 
     auto p = packet(1, 3);
     p.ttl = 1;
-    p.physical = 2;
     incoming.inject(p, id(3));
     mesh.poll(0, collect(events));
     require(events.size() == 1 && outgoing.sent.empty(), "a copy with its last hop is delivered and not passed on");
 
     p.ttl = 3;
-    p.physical = 1;
     incoming.inject(p, id(3));
     mesh.poll(0, collect(events));
     require(events.size() == 1 && outgoing.sent.size() == 1 && mesh.stats().late_forwarded == 1,
@@ -286,11 +282,10 @@ void more_hops_left() {
 
     auto q = packet(1, 3);
     q.id.sequence = 1;
-    q.physical = 1;
     incoming.inject(q, id(3));
     mesh.poll(0, collect(events));
     require(events.size() == 2 && outgoing.sent.size() == 2, "a first copy with hops left goes on");
-    require(outgoing.sent[1].ttl == 2 && outgoing.sent[1].physical == 2, "the receiver charged the hop once");
+    require(outgoing.sent[1].ttl == 2, "the receiver charged the hop once");
     require(incoming.sent.empty(), "point-to-point ingress is not reflected");
 
     q.ttl = 5;
@@ -585,6 +580,27 @@ void graphs() {
         sent += node.mesh->stats().sent;
 
     require(sent < 20, "zero cycle finite forwarding");
+
+    // The loop fuse: a neighbourhood message that came over a cost-0 link goes out on no other, so it crosses one.
+    Graph chain(4);
+    chain.edge(0, 1, Role::Usb);
+    chain.edge(1, 2, Role::Usb);
+    chain.edge(1, 3, Role::Radio);
+    chain.start();
+    chain.nodes[0].mesh->send({.kind = Kind::Neighborhood}, bytes);
+    chain.run();
+    require(chain.nodes[1].events.size() == 1 && chain.nodes[3].events.size() == 1,
+            "across one cost-0 link, then on to the radio neighbour");
+    require(chain.nodes[2].events.empty(), "never across a second cost-0 link");
+
+    Graph heard(3);
+    heard.edge(0, 1, Role::Radio);
+    heard.edge(1, 2, Role::Usb);
+    heard.start();
+    heard.nodes[0].mesh->send({.kind = Kind::Neighborhood}, bytes);
+    heard.run();
+    require(heard.nodes[1].mesh->stats().sent == 1 && heard.nodes[2].events.size() == 1,
+            "heard over radio, it crosses one cost-0 link");
 }
 
 void randomized_graphs() {
@@ -714,7 +730,6 @@ void alias() {
     echo.id = radio.sent[1].id;
     echo.kind = Kind::Flood;
     echo.ttl = 2;
-    echo.physical = 1;
     echo.payload = payload;
     radio.inject(echo, id(3), 2);
     mesh.poll(2, collect(events));

@@ -449,9 +449,16 @@ class Mesh {
         return station == m_config.self || (station == m_config.alias && m_config.alias != StationId{});
     }
 
-    /// Whether a packet as it is may go out on a link of this kind.
-    bool routes(const Packet& packet, Role role) const {
-        return (m_config.routes[static_cast<unsigned>(packet.kind)] & link(role)) && forwards(packet, role);
+    /// Whether a packet as it is may go out on a link of this kind, having come over `arrived` (none if own).
+    bool routes(const Packet& packet, Role role, std::optional<Role> arrived = std::nullopt) const {
+        return (m_config.routes[static_cast<unsigned>(packet.kind)] & link(role)) && forwards(packet, role, arrived);
+    }
+
+    std::optional<Role> arrival(std::optional<std::size_t> ingress) const {
+        if (!ingress)
+            return std::nullopt;
+
+        return m_ports[*ingress].state.role;
     }
 
     bool radio_only() const {
@@ -462,7 +469,8 @@ class Mesh {
     bool forwardable(const Packet& packet, std::optional<std::size_t> ingress) const {
         for (std::size_t i = 0; i < m_ports.size(); ++i) {
             const auto& port = m_ports[i];
-            if (port.active && !(ingress == i && port.state.role != Role::Radio) && routes(packet, port.state.role))
+            if (port.active && !(ingress == i && port.state.role != Role::Radio) &&
+                routes(packet, port.state.role, arrival(ingress)))
                 return true;
         }
 
@@ -508,8 +516,9 @@ class Mesh {
         const bool onward = !own(packet->target) && forwardable(*packet, index);
         bool data = local;
         Seen* seen = nullptr;
+        const bool heard_from_origin = port.state.role == Role::Radio && input.previous_hop == packet->id.origin;
         // Over radio alone, a copy straight from its origin that goes no further cannot come again: nothing to remember.
-        if (onward || packet->physical > 1 || !radio_only()) {
+        if (onward || !heard_from_origin || !radio_only()) {
             const auto [record, first] = remember(*packet);
             if (record->fingerprint != fingerprint(*packet)) {
                 ++m_stats.conflicts;
@@ -537,8 +546,6 @@ class Mesh {
 
         // A callback may run just after this poll sampled its clock. Never expose a future timestamp.
         const auto received_at = std::min(input.received_at_ms, m_now);
-        const bool heard_from_origin =
-            port.state.role == Role::Radio && packet->physical == 1 && input.previous_hop == packet->id.origin;
         if (data)
             deliver(*packet, packet->payload, received_at, heard_from_origin ? input.rssi : std::nullopt, receive);
     }
@@ -572,14 +579,14 @@ class Mesh {
                  std::optional<std::int8_t> rssi, const ReceiveHandler& handler) {
         ++m_stats.data;
         if (handler)
-            handler({p.id, p.target, p.kind, p.ttl, p.physical, p.priority, received_at, rssi, payload});
+            handler({p.id, p.target, p.kind, p.ttl, p.priority, received_at, rssi, payload});
     }
 
     void schedule(Pending& pending, std::optional<std::size_t> ingress) {
         for (std::size_t i = 0; i < m_ports.size(); ++i) {
             const auto& port = m_ports[i];
             if (!port.active || (ingress == i && port.state.role != Role::Radio) ||
-                !routes(pending.packet, port.state.role))
+                !routes(pending.packet, port.state.role, arrival(ingress)))
                 continue;
 
             pending.scheduled = true;

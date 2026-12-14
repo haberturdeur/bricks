@@ -13,21 +13,20 @@
 namespace bricks::disnet::mesh {
 
 using StationId = MacAddress;
-/// Fixed header: flags, domain, origin, boot, sequence, kind with TTL, hop count and priority.
-inline constexpr std::size_t header_bytes = 17;
+/// Fixed header: flags, domain, origin, boot, sequence, kind with TTL, and priority.
+inline constexpr std::size_t header_bytes = 16;
 /// A final target follows the header only for unicast.
 inline constexpr std::size_t target_bytes = 6;
-/// The application payload limit on every link: one ESP-NOW v2 frame (1470 bytes) less a unicast header.
+/// The application payload limit on every link: a unicast datagram fits one ESP-NOW v2 frame (1470 bytes) with a byte
+/// to spare. It stays 1447 so applications sized to it are unaffected.
 inline constexpr std::size_t payload_bytes = 1447;
 inline constexpr std::size_t datagram_bytes = header_bytes + target_bytes + payload_bytes;
-inline constexpr std::uint8_t protocol_version = 3;
+inline constexpr std::uint8_t protocol_version = 4;
 inline constexpr std::uint16_t profile = 2;
 /// The least TTL a message toward the root is sent with.
 inline constexpr std::uint8_t min_root_ttl = 2;
 /// The largest TTL, in hops.
 inline constexpr std::uint8_t max_ttl = 63;
-/// Transmissions along one path, hops that do not count included: a fuse against loops, not a reach.
-inline constexpr std::uint8_t max_physical_hops = 63;
 inline constexpr std::uint8_t max_priority = 15;
 
 inline StationId broadcast() {
@@ -96,7 +95,6 @@ struct Packet {
     /// Hops the message may still take, the one it is on included: 1 reaches the neighbours only.
     std::uint8_t ttl = 1;
     Kind kind = Kind::Neighborhood;
-    std::uint8_t physical = 0; ///< Transmissions so far, before the receiving link.
     std::uint8_t priority = 0; ///< 0 is the most urgent.
     std::span<const std::uint8_t> payload{};
 
@@ -108,16 +106,15 @@ struct Packet {
 inline bool valid(const Packet& p) {
     return station_id(p.id.origin) && p.target != StationId{} && p.payload.size() <= payload_bytes &&
            static_cast<unsigned>(p.kind) < known_kinds && p.ttl <= (p.kind == Kind::Neighborhood ? 1 : max_ttl) &&
-           p.physical <= max_physical_hops &&
            p.priority <= max_priority;
 }
 
 /**
- * @brief Charges the link a packet arrived on: its hop, and its transmission.
- * @return False if the packet had no hop or transmission left for that link, unchanged.
+ * @brief Charges the link a packet arrived on its hop: none for a neighbourhood message on a cost-0 link.
+ * @return False if the packet had no hop left for that link, unchanged.
  */
 inline bool traverse(Packet& packet, Role role) {
-    if (!valid(packet) || !known(role) || packet.physical == max_physical_hops)
+    if (!valid(packet) || !known(role))
         return false;
 
     const auto cost = link_cost(role);
@@ -129,12 +126,20 @@ inline bool traverse(Packet& packet, Role role) {
         return false;
 
     packet.ttl = static_cast<std::uint8_t>(packet.ttl - hop);
-    ++packet.physical;
     return true;
 }
 
-/// Whether a packet as received may still go out on a link of this kind.
-inline bool forwards(const Packet& packet, Role role) {
+/**
+ * @brief Whether a packet as received may still go out on a link of this kind, `arrived` naming the link it came
+ * over (none for an own message).
+ *
+ * A neighbourhood message crosses cost-0 links without paying a hop, so it crosses at most one: one that came over a
+ * cost-0 link never goes out on another.
+ */
+inline bool forwards(const Packet& packet, Role role, std::optional<Role> arrived = std::nullopt) {
+    if (packet.kind == Kind::Neighborhood && arrived && link_cost(*arrived) == 0 && link_cost(role) == 0)
+        return false;
+
     Packet next = packet;
     return traverse(next, role);
 }
@@ -153,7 +158,7 @@ inline std::uint64_t get(std::span<const std::uint8_t> in, std::size_t offset, s
     return result;
 }
 
-/// Offset of the byte of kind (2 bits) and TTL (6 bits), followed by the hop count and the priority.
+/// Offset of the byte of kind (2 bits) and TTL (6 bits), followed by the priority.
 inline constexpr std::size_t counters = 14;
 
 inline std::uint8_t pack(const Packet& p) {
@@ -174,8 +179,7 @@ inline std::optional<std::size_t> encode(const Packet& p, std::span<std::uint8_t
     wire::put(out, 8, p.id.boot, 2);
     wire::put(out, 10, p.id.sequence, 4);
     out[wire::counters] = wire::pack(p);
-    out[wire::counters + 1] = p.physical;
-    out[wire::counters + 2] = p.priority;
+    out[wire::counters + 1] = p.priority;
     if (unicast)
         std::copy_n(p.target.data(), 6, out.begin() + header_bytes);
 
@@ -202,8 +206,7 @@ inline std::optional<Packet> decode(std::span<const std::uint8_t> in) {
     const auto counters = in[wire::counters];
     p.kind = static_cast<Kind>(counters & 3);
     p.ttl = static_cast<std::uint8_t>(counters >> 2);
-    p.physical = in[wire::counters + 1];
-    p.priority = in[wire::counters + 2];
+    p.priority = in[wire::counters + 1];
     if (unicast) {
         std::copy_n(in.begin() + header_bytes, 6, p.target.data());
         if (p.target == broadcast())

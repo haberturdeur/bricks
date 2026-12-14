@@ -1,9 +1,10 @@
-/** Disnet v3/Profile-2 wire codec. No browser APIs or native object layouts. */
+/** Disnet v4/Profile-2 wire codec. No browser APIs or native object layouts. */
 export const PacketKind = Object.freeze({ Neighborhood: 0, Flood: 1, Root: 2 });
 export const Role = Object.freeze({ Radio: 0, Ethernet: 1, Usb: 2, Bluetooth: 3 });
 export const Kind = Object.freeze({ Hello: 1, Confirm: 2, Mesh: 3, Ping: 4, Pong: 5, Log: 6 });
 export const BROADCAST = "ffffffffffff";
-export const HEADER_BYTES = 17;
+export const PROTOCOL_VERSION = 4;
+export const HEADER_BYTES = 16;
 export const PAYLOAD_BYTES = 1447;
 export const DATAGRAM_BYTES = HEADER_BYTES + 6 + PAYLOAD_BYTES;
 export const RECORD_BYTES = 1536;
@@ -11,7 +12,6 @@ export const BODY_BYTES = RECORD_BYTES - 7;
 export const ENCODED_BYTES = 2 * RECORD_BYTES + 2;
 export const LOG_BYTES = 224;
 export const MAX_TTL = 63;
-export const MAX_PHYSICAL = 63;
 const U64_MAX = (1n << 64n) - 1n;
 
 export function integer(value, min, max, name = "integer") {
@@ -52,7 +52,7 @@ export function validPacket(p) {
     integer(p.domain, 0, 255, "domain"); stationId(p.origin); stationId(p.target, true);
     integer(p.boot, 0, 0xffff, "boot"); integer(p.sequence, 0, 0xffffffff, "sequence");
     integer(p.kind, 0, 2, "kind"); integer(p.ttl, 0, p.kind === PacketKind.Neighborhood ? 1 : MAX_TTL, "TTL");
-    integer(p.physical, 0, MAX_PHYSICAL, "physical hops"); integer(p.priority, 0, 15, "priority");
+    integer(p.priority, 0, 15, "priority");
     bytes(p.payload, PAYLOAD_BYTES);
     return true;
   } catch { return false; }
@@ -61,22 +61,22 @@ export function encodePacket(packet) {
   if (!validPacket(packet)) throw new RangeError("Invalid mesh packet");
   const p = packet, unicast = p.target !== BROADCAST, header = HEADER_BYTES + (unicast ? 6 : 0);
   const out = new Uint8Array(header + p.payload.length), d = view(out);
-  out[0] = 3 | (unicast ? 0x10 : 0); out[1] = p.domain; putId(out, 2, p.origin);
+  out[0] = PROTOCOL_VERSION | (unicast ? 0x10 : 0); out[1] = p.domain; putId(out, 2, p.origin);
   d.setUint16(8, p.boot, true); d.setUint32(10, p.sequence, true);
-  out[14] = p.kind | (p.ttl << 2); out[15] = p.physical; out[16] = p.priority;
+  out[14] = p.kind | (p.ttl << 2); out[15] = p.priority;
   if (unicast) putId(out, HEADER_BYTES, p.target);
   out.set(p.payload, header);
   return out;
 }
 export function decodePacket(input) {
   bytes(input);
-  if (input.length < HEADER_BYTES || input.length > DATAGRAM_BYTES || (input[0] & 0x0f) !== 3 || (input[0] & 0xe0)) return null;
+  if (input.length < HEADER_BYTES || input.length > DATAGRAM_BYTES || (input[0] & 0x0f) !== PROTOCOL_VERSION || (input[0] & 0xe0)) return null;
   const unicast = (input[0] & 0x10) !== 0, header = HEADER_BYTES + (unicast ? 6 : 0);
   if (input.length < header) return null;
   const d = view(input);
   const p = {
     domain: input[1], origin: getId(input, 2), boot: d.getUint16(8, true), sequence: d.getUint32(10, true),
-    kind: input[14] & 3, ttl: input[14] >> 2, physical: input[15], priority: input[16],
+    kind: input[14] & 3, ttl: input[14] >> 2, priority: input[15],
     target: unicast ? getId(input, HEADER_BYTES) : BROADCAST, payload: input.slice(header),
   };
   if (unicast && p.target === BROADCAST) return null;
@@ -85,16 +85,15 @@ export function decodePacket(input) {
 /** Charges the link a packet arrived on: a hop, except a neighbourhood message's cost-0 links; none over cost 2. */
 export function traverse(packet, role) {
   const cost = roleCost(role);
-  if (packet.physical >= MAX_PHYSICAL) return null;
   if (packet.kind === PacketKind.Neighborhood && cost === 2) return null;
   const hop = packet.kind !== PacketKind.Neighborhood || cost !== 0;
   if (hop && packet.ttl === 0) return null;
-  const next = { ...packet, ttl: packet.ttl - (hop ? 1 : 0), physical: packet.physical + 1 };
+  const next = { ...packet, ttl: packet.ttl - (hop ? 1 : 0) };
   return validPacket(next) ? next : null;
 }
-/** Exact immutable bytes for duplicate/conflict detection; TTL and hop count are excluded. */
+/** Exact immutable bytes for duplicate/conflict detection; the TTL is excluded. */
 export function immutablePacket(packet) {
-  return encodePacket({ ...packet, ttl: 0, physical: 0 });
+  return encodePacket({ ...packet, ttl: 0 });
 }
 export function equalBytes(a, b) { return a.length === b.length && a.every((byte, i) => byte === b[i]); }
 
@@ -172,7 +171,7 @@ export function encodeHello(h) {
   stationId(h.station); u64(h.nonce); u64(h.boot); integer(h.domain, 0, 0xffffffff);
   const out = new Uint8Array(33), d = view(out);
   d.setBigUint64(0, h.nonce, true); putId(out, 8, h.station); d.setBigUint64(14, h.boot, true);
-  d.setUint32(22, h.domain, true); out[26] = 3; d.setUint16(27, 2, true);
+  d.setUint32(22, h.domain, true); out[26] = PROTOCOL_VERSION; d.setUint16(27, 2, true);
   out[29] = h.role; out[30] = 0; d.setUint16(31, DATAGRAM_BYTES, true);
   return out;
 }

@@ -75,7 +75,7 @@ Every message carries a **kind**, a **TTL** in hops and a **priority**:
 
 | Kind | TTL | Links |
 | --- | --- | --- |
-| `Neighborhood` (0) | 1 | never a cost-2 link; cost-0 links carry it as part of the device without taking its hop |
+| `Neighborhood` (0) | 1 | never a cost-2 link; one cost-0 link carries it as part of the device without taking its hop |
 | `Flood` (1) | 1–63 | every link takes one hop |
 | `Root` (2) | 2–63 at the origin | every link takes one hop |
 | 3 | reserved | rejected |
@@ -98,9 +98,25 @@ urgent than itself; if that is not enough it is refused (`Busy`), and the applic
 keeps it.
 
 The wire carries the TTL left before the receiving link. `traverse` charges the
-link it arrived on: one hop (none for a neighbourhood message on a cost-0 link) and
-one transmission. A **physical hop count**, at most 63, is a fuse against loops of
-cost-0 links once duplicate records are gone; it is not a reach.
+link it arrived on one hop, none for a neighbourhood message on a cost-0 link.
+
+The TTL is the hop count; the kind decides which links a message may use and what
+they cost it. The one crossing that costs nothing is a neighbourhood message on a
+cost-0 link, and without a bound a ring of such links would carry it round for as
+long as duplicate records last, then again once they are gone. So `forwards`, given
+the link a message came over, never sends a neighbourhood message that came over a
+cost-0 link out on another one: it crosses at most one, which joins the two parts
+of a device (a board and the computer at its USB) and no more. Duplicate records
+stop a copy that loops back sooner. A message's own sender may still send it on
+every cost-0 link it has.
+
+The header used to carry a count of transmissions, at most 63, as the fuse for this
+one case. Nothing decided anything on it, and a station heard straight from the
+origin over radio is already known from the last hop, so it was dropped from the
+wire with its byte. Bounding the free crossings to one is simpler and also keeps a
+chain of devices joined by USB from widening the neighbourhood; the cost is that
+a computer with two boards does not pass a neighbourhood message from one board's
+radio to the other's.
 
 ## Forwarding and duplicates
 
@@ -109,7 +125,7 @@ For every datagram received:
 1. Check the live link session, decode, check domain and identity. Drop own
    current-boot copies; count a different boot claiming this station, or a stream
    peer's ID with another boot, as an identity conflict.
-2. Refuse a kind the link may not carry, or a copy with no hop or transmission left
+2. Refuse a kind the link may not carry, or a copy with no hop left
    (`Stats::filtered`).
 3. Find the duplicate record of (origin, boot, sequence); a different fingerprint of
    the immutable fields is a conflict. Only the first copy is delivered. A later
@@ -134,9 +150,9 @@ copy with more hops left, which cost 380 frames a minute in Tet's fixed-TTL grid
 (see Evidence). It mends the reach a first copy lost, at most one more
 transmission per message and station.
 
-`Received` gives the ID, target, kind, TTL left, hops taken, priority, local arrival
-time and payload. `rssi` is set only for a message heard over radio straight from
-its origin (one transmission, last hop = origin).
+`Received` gives the ID, target, kind, TTL left, priority, local arrival time and
+payload. `rssi` is set only for a message heard over radio straight from its origin
+(last hop = origin; a station never passes on its own messages).
 
 Over radio, forwarding is never suppressed because a datagram arrived on that radio:
 other stations may not have heard its sender. On a point-to-point link the datagram
@@ -194,25 +210,28 @@ ring and 33 entries of about 48 bytes, about 5.7 KB. A radio-only station thus
 takes about 13 KB, and up to 29 KB with every duplicate record taken. `sizeof(StreamLink)` is 7,512 bytes plus its 4 KB ring. Heap on a board is
 measured with Tet's firmware.
 
-## Wire format (version 3, profile 2)
+## Wire format (version 4, profile 2)
 
 All integers are little-endian; IDs are six bytes in MAC display order.
 
 | Bytes | Field |
 | ---: | --- |
-| 1 | flags: version (bits 0–3, = 3), unicast (bit 4), bits 5–7 zero |
+| 1 | flags: version (bits 0–3, = 4), unicast (bit 4), bits 5–7 zero |
 | 1 | domain |
 | 6 | origin |
 | 2 | boot |
 | 4 | sequence |
 | 1 | kind (bits 0–1), TTL left (bits 2–7) |
-| 1 | transmissions so far, at most 63 |
 | 1 | priority, at most 15 |
 | 6 | final target, only when unicast |
 
-The header is 17 bytes, 23 with a target. The payload follows; its length comes
+The header is 16 bytes, 22 with a target. The payload follows; its length comes
 from the frame. **One payload limit on every link: 1,447 bytes**, so a unicast of the
-largest payload is exactly one ESP-NOW v2 frame (1,470 bytes). It replaced the earlier fixed 184-byte profile. Splitting a message over
+largest payload fits one ESP-NOW v2 frame (1,470 bytes) with a byte to spare. When
+the transmission count left the header the payload kept its size rather than grow
+by that byte: applications are sized to 1,447 (Tet's frames among them), and one
+byte is not worth changing them. Version 4 differs from version 3 only by that
+byte; a station refuses datagrams and stream Hellos of another version. It replaced the earlier fixed 184-byte profile. Splitting a message over
 frames was turned down: one 1,470-byte frame takes about 12.5 ms on air, eight
 240-byte frames about 22 ms, and all eight must arrive.
 
@@ -235,7 +254,7 @@ rare.
 
 | Kind | Body |
 | --- | --- |
-| 1: Hello | sender nonce u64, station 6 bytes, boot u64, domain u32, version u8 (3), profile u16 (2), role u8, zero u8, largest datagram u16 |
+| 1: Hello | sender nonce u64, station 6 bytes, boot u64, domain u32, version u8 (4), profile u16 (2), role u8, zero u8, largest datagram u16 |
 | 2: Confirm | sender nonce u64, receiver nonce u64 |
 | 3: Mesh | the two nonces, then a mesh datagram |
 | 4: Ping / 5: Pong | the two nonces, probe counter u32 |
@@ -272,13 +291,15 @@ most Tet frames are under 250 bytes; memory is sized by actual frame lengths and
 Host tests, run with `cmake -S disnet/test -B <dir>`, build, `ctest`:
 
 - `disnet_mesh_protocol_tests`: golden bytes, truncations, reserved kind and flags,
-  neighbourhood TTL, largest unicast in one ESP-NOW frame, hop and fuse charging.
+  neighbourhood TTL, largest unicast in one ESP-NOW frame, the previous version
+  refused, hop charging, and the one-cost-0-link fuse.
 - `disnet_mesh_tests`: single delivery, a later copy forwarded only when no copy
   went on, duplicate records by time and their cap, conflicts, rssi only
   from the origin, unicast filtering, sessions and identity conflicts, kind routes,
   TTL ranges and the cap at 63, own messages refused and never dropped or expired,
   own urgent messages evicting less urgent forwarded ones, byte-paced
-  forwarding with fractional credit at 900 B/s, priorities and eviction, zero-cost cycles, and 400 random graphs
+  forwarding with fractional credit at 900 B/s, priorities and eviction, zero-cost cycles, a neighbourhood message crossing one
+  USB link and not a second, and 400 random graphs
   for TTL 1 and TTL 3 where every station receives at most once, only where an
   exhaustive walk reaches, and always when it is the origin's neighbour.
 - `disnet_stream_link_tests`: CRC vector, every split of a fully escaped largest

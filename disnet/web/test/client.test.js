@@ -16,13 +16,13 @@ function setup(role = Role.Usb) {
   return { client, peer, transport, time(t) { now = t; } };
 }
 const packet = (extra = {}) => ({ domain: 7, origin: '020000000002', target: 'ffffffffffff', boot: 2, sequence: 1,
-  kind: PacketKind.Flood, ttl: 3, physical: 0, priority: 0, payload: Uint8Array.of(9), ...extra });
+  kind: PacketKind.Flood, ttl: 3, priority: 0, payload: Uint8Array.of(9), ...extra });
 test('client delivers once; every later copy is a duplicate', async () => {
   const { client, transport } = setup(); await flush(); assert.ok(client.ready);
   const data = [];
   client.addEventListener('message', e => data.push(e.detail));
-  transport.inject(packet({ ttl: 2, physical: 1 })); await flush();
-  transport.inject(packet({ ttl: 2, physical: 1 })); await flush();
+  transport.inject(packet({ ttl: 2 })); await flush();
+  transport.inject(packet({ ttl: 2 })); await flush();
   assert.equal(data.length, 1); assert.equal(data[0].ttl, 1); assert.equal(client.stats.duplicates, 1);
   transport.inject(packet({ ttl: 5, payload: Uint8Array.of(7) })); assert.equal(client.stats.conflicts, 1);
   transport.inject(packet({ sequence: 2, boot: 999 })); assert.equal(client.stats.identityConflicts, 1);

@@ -27,7 +27,6 @@ struct Received {
     StationId target;
     Kind kind;
     std::uint8_t ttl;      ///< Hops it had left on arrival.
-    std::uint8_t hops;     ///< Transmissions it took to arrive, the last included.
     std::uint8_t priority;
     std::uint64_t received_at_ms;
     /// Signal strength in dBm, only for a message heard over radio straight from its origin.

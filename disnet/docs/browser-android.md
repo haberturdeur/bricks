@@ -38,8 +38,8 @@ network's forwarding path; it is an implementation choice.
 
 [`protocol.js`](../web/src/protocol.js) matches
 [`mesh_protocol.hpp`](../include/bricks/disnet/mesh_protocol.hpp) and
-[`stream_protocol.hpp`](../include/bricks/disnet/stream_protocol.hpp): version 3,
-profile 2, 17-byte headers (23 with a target), 1,447-byte payloads, little-endian
+[`stream_protocol.hpp`](../include/bricks/disnet/stream_protocol.hpp): version 4,
+profile 2, 16-byte headers (22 with a target), 1,447-byte payloads, little-endian
 fields, escaped stream records and CRC32C. Session nonces and the Hello's boot use
 `BigInt`; a packet's boot is the low 16 bits. The stream decoder bounds decoded
 records to 1,536 bytes, retains at most 3,074 raw candidate bytes for console
@@ -76,7 +76,8 @@ is `Neighborhood`. Self-addressed sends deliver locally after admission.
 Ingress charges a hop as the C++ mesh does: every link for `Flood` and `Root`
 messages; for a `Neighborhood` message USB takes none, Bluetooth one, and Ethernet
 refuses it. `message` events carry origin, boot, sequence, target, kind, TTL left,
-physical hops, priority, payload and receive time. Domain, kind, TTL, identity and
+priority, payload and receive time; since 0.4.0 no count of transmissions, which
+left the wire. Domain, kind, TTL, identity and
 direct-peer boot checks precede delivery. A 128-entry FIFO cache compares exact
 immutable packet bytes; every copy after the first is a duplicate, and suppression
 ends at eviction.
@@ -192,7 +193,7 @@ they do not prove browser/OS API availability.
 Remaining integration is explicit: firmware binary USB ownership, the BLE GATT
 service, real desktop/Android permission and throughput checks,
 a user-facing connect screen, and optional native Android packaging. The
-library is version 0.3.0; the mesh wire is version 3, profile 2.
+library is version 0.4.0; the mesh wire is version 4, profile 2.
 
 The optional [console-sharing extension](console-sharing.md) adds `log` events
 with byte chunks, a `framed` flag and receive time. These diagnostics are separate
