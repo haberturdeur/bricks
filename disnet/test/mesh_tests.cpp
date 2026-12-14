@@ -691,8 +691,74 @@ void randomized_graphs() {
     std::cout << compared << " bounded graph/scope comparisons passed\n";
 }
 
+/// A station with an alias sends as either address, and takes both as its own: echoes of either are dropped, messages to
+/// either are delivered and not passed on.
+void alias() {
+    FakeLink radio;
+    radio.current.role = Role::Radio;
+    std::array<Link*, 1> links{&radio};
+    Mesh mesh({.self = id(2), .alias = id(12), .boot = 102}, links);
+    std::vector<Event> events;
+    const std::array<std::uint8_t, 1> payload{7};
+    mesh.poll(0, collect(events));
+    require(mesh.alias() == id(12), "the alias is kept");
+    require(mesh.send({.kind = Kind::Flood, .ttl = 3}, payload) == SendResult::Queued &&
+                mesh.send({.kind = Kind::Flood, .ttl = 3}, payload, Mesh::From::Alias) == SendResult::Queued,
+            "sends as either address");
+    mesh.poll(1, collect(events));
+    require(radio.sent.size() == 2 && radio.sent[0].id.origin == id(2) && radio.sent[1].id.origin == id(12) &&
+                radio.sent[0].id.sequence != radio.sent[1].id.sequence,
+            "each from its own address");
+
+    Packet echo;
+    echo.id = radio.sent[1].id;
+    echo.kind = Kind::Flood;
+    echo.ttl = 2;
+    echo.physical = 1;
+    echo.payload = payload;
+    radio.inject(echo, id(3), 2);
+    mesh.poll(2, collect(events));
+    require(events.empty() && radio.sent.size() == 2 && mesh.stats().identity_conflicts == 0,
+            "an echo of the alias's own message is dropped");
+
+    echo.id.boot = 7;
+    radio.inject(echo, id(3), 3);
+    mesh.poll(3, collect(events));
+    require(events.empty() && mesh.stats().identity_conflicts == 1, "another boot claiming the alias is a conflict");
+
+    auto p = packet(1);
+    p.target = id(12);
+    radio.inject(p, id(1), 4);
+    mesh.poll(4, collect(events));
+    require(events.size() == 1 && radio.sent.size() == 2, "a message to the alias is delivered and not passed on");
+
+    require(mesh.send({.kind = Kind::Flood, .ttl = 3, .target = id(12)}, payload) == SendResult::Queued, "to itself");
+    mesh.poll(5, collect(events));
+    require(events.size() == 2 && radio.sent.size() == 2, "an own message to the alias is delivered here");
+
+    Mesh plain({.self = id(4), .boot = 104}, links);
+    bool refused = false;
+    try {
+        plain.send({}, payload, Mesh::From::Alias);
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    require(refused && plain.alias() == StationId{}, "no alias, no sending from one");
+
+    for (const auto& bad : {id(2), broadcast()}) {
+        refused = false;
+        try {
+            Mesh wrong({.self = id(2), .alias = bad, .boot = 102}, links);
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        require(refused, "an alias is another station id");
+    }
+}
+
 int main() {
     delivery();
+    alias();
     sessions();
     more_hops_left();
     duplicates_by_time();

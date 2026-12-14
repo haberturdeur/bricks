@@ -23,6 +23,9 @@ class Mesh {
 
     struct Config {
         StationId self{};
+        /// A second address of this station, all zero for none: it sends as either (`send`'s `from`), and takes messages
+        /// from either as its own and to either as to itself.
+        StationId alias{};
         std::uint16_t boot = 0;
         std::uint8_t domain = 0;
         std::size_t arena_bytes = 5120;     ///< Bytes of every queued datagram together.
@@ -52,7 +55,9 @@ class Mesh {
     Mesh(Config config, std::span<Link* const> links)
         : m_config(config), m_ports(links.size()), m_packets(config.packets), m_order(config.packets),
           m_arena(std::make_unique<std::uint8_t[]>(config.arena_bytes)) {
-        if (!station_id(config.self) || links.size() > max_links || config.arena_bytes < datagram_bytes ||
+        if (!station_id(config.self) || (config.alias != StationId{} && (!station_id(config.alias) ||
+                                                                          config.alias == config.self)) ||
+            links.size() > max_links || config.arena_bytes < datagram_bytes ||
             config.packets < 2 || !config.local_packets || config.local_packets >= config.packets || !config.seen ||
             config.seen_ms < config.queue_lifetime_ms ||
             !config.input_per_link || !config.output_per_link || !config.forwarded_per_link ||
@@ -73,6 +78,11 @@ class Mesh {
 
     StationId my_address() const {
         return m_config.self;
+    }
+
+    /// The second address, all zero for none.
+    StationId alias() const {
+        return m_config.alias;
     }
 
     const Stats& stats() const {
@@ -116,13 +126,20 @@ class Mesh {
         return slots && room >= datagram_bytes;
     }
 
-    SendResult send(const SendOptions& options, std::span<const std::uint8_t> payload) {
+    /// Which of the station's addresses an own message is from.
+    enum class From : std::uint8_t { Self, Alias };
+
+    /// @throws std::invalid_argument For invalid options, or `From::Alias` without an alias.
+    SendResult send(const SendOptions& options, std::span<const std::uint8_t> payload, From from = From::Self) {
         if (payload.size() > payload_bytes)
             return SendResult::TooLarge;
 
+        if (from == From::Alias && m_config.alias == StationId{})
+            throw std::invalid_argument("mesh send from an alias it does not have");
+
         Packet packet;
         packet.domain = m_config.domain;
-        packet.id = {m_config.self, m_config.boot, m_sequence};
+        packet.id = {from == From::Alias ? m_config.alias : m_config.self, m_config.boot, m_sequence};
         packet.target = options.target;
         packet.kind = options.kind;
         packet.ttl = options.ttl;
@@ -189,7 +206,7 @@ class Mesh {
             if (!pending.used || pending.scheduled)
                 continue;
 
-            if (pending.packet.target == m_config.self) {
+            if (own(pending.packet.target)) {
                 deliver(pending.packet, pending.packet.payload, m_now, std::nullopt, receive);
                 release(pending);
             } else {
@@ -373,7 +390,7 @@ class Mesh {
             }
 
             port.active = state.up && known(state.role) &&
-                          (state.role == Role::Radio || (station_id(state.peer) && state.peer != m_config.self));
+                          (state.role == Role::Radio || (station_id(state.peer) && !own(state.peer)));
         }
 
         // Reject colliding live incarnations symmetrically; no registration-order winner.
@@ -427,6 +444,11 @@ class Mesh {
         return {&m_seen.back(), true};
     }
 
+    /// Whether this station is `station`, by its address or its alias.
+    bool own(const StationId& station) const {
+        return station == m_config.self || (station == m_config.alias && m_config.alias != StationId{});
+    }
+
     /// Whether a packet as it is may go out on a link of this kind.
     bool routes(const Packet& packet, Role role) const {
         return (m_config.routes[static_cast<unsigned>(packet.kind)] & link(role)) && forwards(packet, role);
@@ -466,10 +488,10 @@ class Mesh {
             return;
         }
 
-        if (packet->id.origin == m_config.self && packet->id.boot == m_config.boot)
+        if (own(packet->id.origin) && packet->id.boot == m_config.boot)
             return;
 
-        if (packet->id.origin == m_config.self ||
+        if (own(packet->id.origin) ||
             (port.state.role != Role::Radio && packet->id.origin == port.state.peer &&
              packet->id.boot != static_cast<std::uint16_t>(port.state.peer_boot))) {
             ++m_stats.identity_conflicts;
@@ -482,8 +504,8 @@ class Mesh {
             return;
         }
 
-        const bool local = packet->target == broadcast() || packet->target == m_config.self;
-        const bool onward = packet->target != m_config.self && forwardable(*packet, index);
+        const bool local = packet->target == broadcast() || own(packet->target);
+        const bool onward = !own(packet->target) && forwardable(*packet, index);
         bool data = local;
         Seen* seen = nullptr;
         // Over radio alone, a copy straight from its origin that goes no further cannot come again: nothing to remember.

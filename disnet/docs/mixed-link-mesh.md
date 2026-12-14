@@ -48,6 +48,15 @@ A station has one persistent identity, a six-byte `StationId`, whatever its link
 its radio MAC, or a provisioned ID for a station without radio. Each boot takes a
 random 16-bit boot number; a message is identified by (origin, boot, sequence).
 
+A station may have a second identity, `Mesh::Config::alias`, for a part of it that
+others know as a station of its own: Tet's gateway board carries both the device
+that plays on it and the root on the computer at its USB. `send(options, payload,
+Mesh::From::Alias)` sends from the alias, with the station's boot and its one
+sequence counter. Everywhere else the alias counts as the station itself: copies of
+its own messages are dropped, another boot claiming it is an identity conflict, a
+message to it is delivered and not passed on, and a stream peer claiming it is
+refused. Without an alias (all zero), the mesh is as before.
+
 Link kinds (`Role`) and their **cost**:
 
 | Kind | Cost | Meaning of the cost |
